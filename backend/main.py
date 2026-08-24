@@ -4,33 +4,30 @@ import logging
 import os
 from uuid import uuid4
 
+# App-level INFO logs (fast-path gates, skill recording, replay decisions) were invisible because nothing configured the 'backend' logger; every debugging session re-paid that blindness. Idempotent so uvicorn reloads don't stack handlers; uvicorn's own access logs are untouched.
+p_backend_logger = logging.getLogger("backend")
+if not p_backend_logger.handlers:
+    p_h = logging.StreamHandler()
+    p_h.setFormatter(logging.Formatter("%(asctime)s %(levelname).1s %(name)s: %(message)s", "%H:%M:%S"))
+    p_backend_logger.addHandler(p_h)
+    p_backend_logger.setLevel(logging.INFO)
+    p_backend_logger.propagate = False
+
 logger = logging.getLogger(__name__)
 
 from fastapi.responses import JSONResponse, HTMLResponse
 from fastapi import Request
 
-# In-memory store for pending OAuth flows (state -> {provider, code_verifier, redirect_uri})
-_pending_oauth: dict[str, dict] = {}
-# Recently-completed OAuth states so the /api/subscriptions/callback handler
-# can distinguish a legitimate duplicate callback (browser prefetch, refresh,
-# or Google redirect retry after a slow first response) from a truly stale
-# request. Bounded FIFO — drops the oldest entries once it grows past
-# _MAX_COMPLETED_OAUTH so it can't leak memory.
-_completed_oauth: list[str] = []
-_MAX_COMPLETED_OAUTH = 64
-
-
-def _mark_oauth_completed(state: str) -> None:
-    if state in _completed_oauth:
-        return
-    _completed_oauth.append(state)
-    # Trim head if we've outgrown the bound
-    while len(_completed_oauth) > _MAX_COMPLETED_OAUTH:
-        _completed_oauth.pop(0)
+from backend.apps.oauth_state import (
+    pending_oauth,
+    completed_oauth,
+    MAX_COMPLETED_OAUTH,
+    mark_oauth_completed,
+)
 from backend.config.Apps import MainApp
 from backend.apps.health.health import health
 from backend.apps.agents.agents import agents
-from backend.apps.agents.ws_manager import ws_manager
+from backend.apps.agents.core.ws_manager import ws_manager
 from backend.apps.skills.skills import skills
 from backend.apps.tools_lib.tools_lib import tools_lib
 from backend.apps.modes.modes import modes
@@ -38,21 +35,30 @@ from backend.apps.settings.settings import settings
 from backend.apps.mcp_registry.mcp_registry import mcp_registry
 from backend.apps.skill_registry.skill_registry import skill_registry
 from backend.apps.outputs.outputs import outputs
+from backend.apps.outputs.versions_routes import output_versions
 from backend.apps.dashboards.dashboards import dashboards
+from backend.apps.swarm.swarm import swarm
 from backend.apps.service.service import service
 from backend.apps.subscription.router import subscription
 from backend.apps.auth.router import auth
 from backend.apps.web.web import web
-from backend.apps.agents.anthropic_proxy import anthropic_proxy
+from backend.apps.onboarding.onboarding import onboarding
+from backend.apps.voice.polish import voice
+from backend.apps.memory.router import memory
+from backend.apps.help.bundle import help_app
+from backend.apps.agents.proxy.anthropic_proxy import anthropic_proxy
+from backend.apps.agents.core.openai_passthrough import openai_passthrough
+from backend.apps.workflows.workflows import workflows
+from backend.apps.workflows.cloud.routes import cloud_workflows
+from backend.apps.apps_sdk.apps_sdk import apps_sdk
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import WebSocket, WebSocketDisconnect
 import json
 
-main_app = MainApp([health, agents, skills, tools_lib, modes, settings, mcp_registry, skill_registry, outputs, dashboards, service, subscription, auth, web, anthropic_proxy])
+main_app = MainApp([health, agents, skills, tools_lib, modes, settings, mcp_registry, skill_registry, outputs, output_versions, dashboards, swarm, service, subscription, auth, web, onboarding, voice, memory, help_app, anthropic_proxy, workflows, cloud_workflows, openai_passthrough, apps_sdk])
 app = main_app.app
 
-# Generate per-install auth token BEFORE we bind the HTTP port. By the
-# time any request lands, the token file exists. See backend/auth.py.
+# Generate per-install auth token BEFORE we bind the HTTP port. By the time any request lands, the token file exists. See backend/auth.py.
 from backend.auth import (
     init_auth_token,
     install_token_scrubber,
@@ -61,18 +67,27 @@ from backend.auth import (
     is_origin_allowed,
 )
 init_auth_token()
-# Install the log scrubber AFTER the token exists so any log line that
-# accidentally embeds it (subprocess env dumps, urllib retry traces,
-# proxied-request error bodies) gets redacted before hitting handlers.
+# Install the log scrubber AFTER the token exists so any log line that accidentally embeds it (subprocess env dumps, urllib retry traces, proxied-request error bodies) gets redacted before hitting handlers.
 install_token_scrubber()
 
+# Generate the per-install id (installation_id) at the same pre-bind moment as the auth token. It is otherwise created lazily on the first analytics submission, so on a clean install the sign-in window can render and build its Google/email OAuth URL (which embeds install_id) before that submission fires, producing an empty install_id that the cloud rejects. Generating here guarantees the very first GET /api/settings already carries it. Platform-agnostic; wrapped so a settings hiccup never blocks startup, and the lazy path stays as a fallback.
+try:
+    import re as p_re
+    import uuid as p_uuid
+    from backend.apps.settings.store import load_settings as p_load_boot_settings, save_settings as p_save_boot_settings
+    p_boot_settings = p_load_boot_settings()
+    if not getattr(p_boot_settings, "installation_id", None):
+        # Electron resolves this before startup so analytics and affiliate attribution share one install id.
+        p_env_iid = os.environ.get("OPENSWARM_INSTALLATION_ID", "")
+        p_boot_settings.installation_id = (
+            p_env_iid if p_re.fullmatch(r"[A-Za-z0-9_-]{8,128}", p_env_iid) else p_uuid.uuid4().hex
+        )
+        p_save_boot_settings(p_boot_settings)
+except Exception:
+    pass
 
-# CORS: previously wide open (`allow_origins=["*"]`), which combined with
-# `allow_credentials=True` was a security footgun — any external origin
-# could CORS-preflight us. Now restricted to Electron renderer origins +
-# localhost dev servers. The token middleware below provides the
-# *primary* defense; CORS is defense-in-depth so a misconfigured page
-# can't even reach us.
+
+# CORS: previously wide open (`allow_origins=["*"]`), which combined with `allow_credentials=True` was a security footgun, any external origin could CORS-preflight us. Now restricted to Electron renderer origins + localhost dev servers. The token middleware below provides the *primary* defense; CORS is defense-in-depth so a misconfigured page can't even reach us.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -85,34 +100,28 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    # Every cross-origin POST from the Electron renderer (file:// → http://localhost:8324)
-    # carries Authorization: Bearer, which CORS classifies as non-simple and
-    # forces a preflight OPTIONS before EACH POST. With no max_age the browser
-    # re-preflights on a tight schedule (~5 s in Chromium); under heavy
-    # interaction we observed a 1:1 OPTIONS-to-POST ratio in the dev log,
-    # doubling roundtrip count for no reason. Caching the preflight result
-    # for 10 minutes drops that to one OPTIONS per ~600 POSTs.
+    # Every cross-origin POST from the Electron renderer (file:// → http://localhost:8324) carries Authorization: Bearer, which CORS classifies as non-simple and forces a preflight OPTIONS before EACH POST. With no max_age the browser re-preflights on a tight schedule (~5 s in Chromium); under heavy interaction we observed a 1:1 OPTIONS-to-POST ratio in the dev log, doubling roundtrip count for no reason. Caching the preflight result for 10 minutes drops that to one OPTIONS per ~600 POSTs.
     max_age=600,
 )
 
 
 @app.middleware("http")
-async def _auth_middleware(request: Request, call_next):
+async def p_auth_middleware(request: Request, call_next):
     """Reject HTTP requests without our per-install bearer token.
 
     Exemptions (see `auth.is_path_exempt`):
-      - `/api/subscriptions/callback` — external OAuth redirects
-      - `/api/health`, `/api/version` — Electron boot handshake
-      - `OPTIONS` preflights — browsers don't send Authorization on them
+      - `/api/subscriptions/callback`, external OAuth redirects
+      - `/api/health`, `/api/version`, Electron boot handshake
+      - `OPTIONS` preflights, browsers don't send Authorization on them
 
     Anything else requires `Authorization: Bearer <token>` OR
     `x-openswarm-token: <token>`. Failure responds with 401 and a short
-    JSON error — no upstream handler sees the request.
+    JSON error, no upstream handler sees the request.
 
     The anthropic-proxy route (`/api/anthropic-proxy/v1/*`) is NOT
     exempt. Its caller (the Claude Code CLI we spawn) is configured
     with `ANTHROPIC_API_KEY=<our_token>` so the CLI's `x-api-key`
-    header carries our token — which `request_matches_token` accepts
+    header carries our token, which `request_matches_token` accepts
     via its auth-header branches.
     """
     # Preflights never carry Authorization.
@@ -121,31 +130,33 @@ async def _auth_middleware(request: Request, call_next):
     elif is_path_exempt(request.url.path):
         response = await call_next(request)
     else:
-        # Accept Authorization Bearer, x-openswarm-token, OR x-api-key
-        # (CLI path — CLI sends x-api-key with our token as value).
+        # Accept Authorization Bearer, x-openswarm-token, OR x-api-key (CLI path, CLI sends x-api-key with our token as value).
         headers = dict(request.headers)
         x_api_key = headers.get("x-api-key") or headers.get("X-API-Key")
-        # Accept `?token=<token>` query param too. Required for browser-driven
-        # GETs that can't set headers — notably the App Builder iframe loading
-        # /api/outputs/.../serve/index.html via <iframe src="...">.
+        # Accept `?token=<token>` query param too. Required for browser-driven GETs that can't set headers, notably the App Builder iframe loading /api/outputs/.../serve/index.html via <iframe src="...">.
         auth_ok = request_matches_token(headers, query_params=dict(request.query_params))
         if not auth_ok and x_api_key:
-            import secrets as _s
-            from backend.auth import get_auth_token as _gt
-            auth_ok = _s.compare_digest(x_api_key, _gt() or "\x00")
+            import secrets as p_s
+            from backend.auth import get_auth_token as p_gt
+            auth_ok = p_s.compare_digest(x_api_key, p_gt() or "\x00")
         if not auth_ok:
             logger.warning(
                 f"auth: rejecting {request.method} {request.url.path} "
                 f"(origin={headers.get('origin', '-')}, no valid token)"
             )
+            # This middleware sits OUTSIDE CORSMiddleware, so an early 401 skips its headers and a cross-origin caller (e.g. the vite dev server) sees an opaque "CORS blocked" instead of an honest 401. Echo the origin ONLY when it matches the CORS allow-list (same regex), so the 401 is legible without re-opening CORS to arbitrary origins.
+            import re as p_re
+            p_origin = headers.get("origin")
+            p_allowed = bool(p_origin) and bool(p_re.match(r"^(file://.*|http://localhost:\d+|http://127\.0\.0\.1:\d+|https://(api\.)?openswarm\.com)$", p_origin))
+            p_cors = {"Access-Control-Allow-Origin": p_origin, "Access-Control-Allow-Credentials": "true"} if p_allowed else {}
             return JSONResponse(
                 {"error": "unauthorized", "detail": "missing or invalid token"},
                 status_code=401,
+                headers=p_cors,
             )
         response = await call_next(request)
 
-    # Private-Network-Access header for the one remaining public-origin
-    # path (OAuth callback). Harmless on other requests.
+    # Private-Network-Access header for the one remaining public-origin path (OAuth callback). Harmless on other requests.
     response.headers.setdefault("Access-Control-Allow-Private-Network", "true")
     return response
 
@@ -167,7 +178,7 @@ async def websocket_session(websocket: WebSocket, session_id: str):
         things that end a run are: natural completion, explicit
         `agent:stop`, REST `/close`, or process shutdown.
     """
-    if not _ws_auth_ok(websocket):
+    if not p_ws_auth_ok(websocket):
         return
     await ws_manager.connect_session(session_id, websocket)
     try:
@@ -178,30 +189,22 @@ async def websocket_session(websocket: WebSocket, session_id: str):
             payload = msg.get("data", {})
 
             if event == "client:hello":
-                # Resume handshake. The client sends this immediately
-                # after the WS opens, with `last_seq` = the highest
-                # seq it has applied. We replay anything newer; on
-                # first connect last_seq=0 and replay() correctly
-                # returns nothing (empty buffer) or the persisted
-                # terminal event for already-finished sessions.
+                # Resume handshake. The client sends this immediately after the WS opens, with `last_seq` = the highest seq it has applied. We replay anything newer; on first connect last_seq=0 and replay() correctly returns nothing (empty buffer) or the persisted terminal event for already-finished sessions.
                 last_seq = int(payload.get("last_seq") or 0)
                 connection_uuid = payload.get("connection_uuid") or ""
                 ack = await ws_manager.replay_to(session_id, websocket, last_seq)
-                from backend.apps.agents.seq_log import seq_log as _sl
+                from backend.apps.agents.core.seq_log import seq_log as p_sl
                 await websocket.send_text(json.dumps({
                     "event": "server:hello",
                     "session_id": session_id,
                     "data": {
                         "connection_uuid": connection_uuid,
-                        "current_seq": _sl.current_seq(session_id),
+                        "current_seq": p_sl.current_seq(session_id),
                         "ack": ack,
                     },
                 }))
             elif event == "client:ping":
-                # Heartbeat. Cheap, keeps NATs/firewalls from
-                # silently dropping the connection. Carry the
-                # client's nonce back so it can match pong→ping for
-                # round-trip latency tracking if it wants.
+                # Heartbeat. Cheap, keeps NATs/firewalls from silently dropping the connection. Carry the client's nonce back so it can match pong→ping for round-trip latency tracking if it wants.
                 await websocket.send_text(json.dumps({
                     "event": "server:pong",
                     "session_id": session_id,
@@ -236,15 +239,14 @@ async def websocket_session(websocket: WebSocket, session_id: str):
                 from backend.apps.agents.agent_manager import agent_manager
                 await agent_manager.stop_agent(session_id)
     except WebSocketDisconnect:
-        # Drops the socket from the connection list. Does NOT cancel
-        # the agent task — that's intentional. See module docstring.
+        # Drops the socket from the connection list. Does NOT cancel the agent task, that's intentional. See module docstring.
         ws_manager.disconnect_session(session_id, websocket)
 
-def _ws_auth_ok(websocket: WebSocket) -> bool:
+def p_ws_auth_ok(websocket: WebSocket) -> bool:
     """Validate token + origin before accepting a WS. Returns True if OK.
 
-    On failure closes with 4401 (custom app-level code) and returns False
-    — the caller must NOT call `websocket.accept()` or read any data.
+    On failure closes with 4401 (custom app-level code) and returns False,
+    the caller must NOT call `websocket.accept()` or read any data.
     """
     headers = dict(websocket.headers)
     qp = dict(websocket.query_params)
@@ -253,36 +255,31 @@ def _ws_auth_ok(websocket: WebSocket) -> bool:
     origin_ok = is_origin_allowed(origin)
     if not (token_ok and origin_ok):
         reason = "bad token" if not token_ok else f"bad origin ({origin})"
-        logger.warning(f"ws: rejecting connection to {websocket.url.path} — {reason}")
-        # Can't `await websocket.close()` before accept(), so schedule the
-        # close in a task. The client receives a 403 on handshake.
-        import asyncio as _asyncio
-        _asyncio.create_task(websocket.close(code=4401))
+        logger.warning(f"ws: rejecting connection to {websocket.url.path}, {reason}")
+        # Can't `await websocket.close()` before accept(), so schedule the close in a task. The client receives a 403 on handshake.
+        import asyncio as p_asyncio
+        p_asyncio.create_task(websocket.close(code=4401))
         return False
     return True
 
 
 @app.websocket("/ws/outputs/runtime/{workspace_id}/logs")
-async def websocket_runtime_logs(websocket: WebSocket, workspace_id: str):
+async def websocket_runtime_logs(websocket: WebSocket, workspace_id: str, instance: int = 1):
     """Stream the persistent app-backend's stdout/stderr to the Terminal
     pane. On connect we replay the runtime's ring buffer so a Terminal
     tab opened mid-session sees the context it missed, then we tail
-    every subsequent line until disconnect."""
-    if not _ws_auth_ok(websocket):
+    every subsequent line until disconnect. `instance` targets a specific
+    dashboard card's runtime when the same app is open more than once."""
+    if not p_ws_auth_ok(websocket):
         return
     await websocket.accept()
     from backend.apps.outputs.runtime import manager as runtime_manager
-    rt = runtime_manager.get(workspace_id)
+    rt = runtime_manager.get(workspace_id, instance)
     if rt is None:
-        # No active runtime — surface that to the client and close. The
-        # frontend will call /runtime/start and reconnect. Also emit a
-        # status frame with is_new_mode (computed from disk) so the
-        # preview pane shows the "starting preview…" placeholder for
-        # webapp_template workspaces instead of falling back to the
-        # legacy /serve/index.html URL (which 404s in new-mode).
+        # No active runtime, surface that to the client and close. The frontend will call /runtime/start and reconnect. Also emit a status frame with is_new_mode (computed from disk) so the preview pane shows the "starting preview…" placeholder for webapp_template workspaces instead of falling back to the legacy /serve/index.html URL (which 404s in new-mode).
         try:
-            from backend.apps.outputs.outputs import _runtime_status_payload
-            status = _runtime_status_payload(workspace_id)
+            from backend.apps.outputs.outputs import runtime_status_payload
+            status = runtime_status_payload(workspace_id)
             await websocket.send_text(json.dumps({
                 "event": "runtime:status",
                 "workspace_id": workspace_id,
@@ -295,21 +292,18 @@ async def websocket_runtime_logs(websocket: WebSocket, workspace_id: str):
         finally:
             await websocket.close()
         return
-    # Buffer log lines from the synchronous subscriber callback into an
-    # asyncio.Queue we can `await` on the WS sender side. The subscribe
-    # call replays the ring buffer synchronously, so the queue gets
-    # primed with existing lines before we enter the loop.
+    # Buffer log lines from the synchronous subscriber callback into an asyncio.Queue we can `await` on the WS sender side. The subscribe call replays the ring buffer synchronously, so the queue gets primed with existing lines before we enter the loop.
     queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
 
-    def _on_line(line) -> None:
+    def p_on_line(line) -> None:
         try:
             queue.put_nowait((line.stream, line.text))
         except asyncio.QueueFull:
             pass
 
-    unsubscribe = rt.subscribe(_on_line)
+    unsubscribe = rt.subscribe(p_on_line)
 
-    def _build_status_frame() -> dict:
+    def p_build_status_frame() -> dict:
         return {
             "event": "runtime:status",
             "workspace_id": workspace_id,
@@ -324,12 +318,8 @@ async def websocket_runtime_logs(websocket: WebSocket, workspace_id: str):
         }
 
     try:
-        # Initial status frame so the client knows port/running state
-        # without a second HTTP round-trip. `frontend_url` is the
-        # new-mode preview pointer (Vite dev server); `backend_url` is
-        # the workspace's optional FastAPI backend (old-mode backend.py
-        # OR new-mode post-backend_init.sh).
-        await websocket.send_text(json.dumps(_build_status_frame()))
+        # Initial status frame so the client knows port/running state without a second HTTP round-trip. `frontend_url` is the new-mode preview pointer (Vite dev server); `backend_url` is the workspace's optional FastAPI backend (old-mode backend.py OR new-mode post-backend_init.sh).
+        await websocket.send_text(json.dumps(p_build_status_frame()))
         while True:
             stream, text = await queue.get()
             await websocket.send_text(json.dumps({
@@ -337,14 +327,9 @@ async def websocket_runtime_logs(websocket: WebSocket, workspace_id: str):
                 "workspace_id": workspace_id,
                 "data": {"stream": stream, "text": text},
             }))
-            # Runtime-level events (start, frontend-ready, exit) flow
-            # through the same log channel with stream="runtime". When
-            # the client sees one, it usually wants the fresh status —
-            # bind-ready in particular flips frontend_url from null
-            # to the Vite URL and the preview pane has to know to
-            # switch over. Re-push status after every runtime line.
+            # Runtime-level events (start, frontend-ready, exit) flow through the same log channel with stream="runtime". When the client sees one, it usually wants the fresh status; bind-ready in particular flips frontend_url from null to the Vite URL and the preview pane has to know to switch over. Re-push status after every runtime line.
             if stream == "runtime":
-                await websocket.send_text(json.dumps(_build_status_frame()))
+                await websocket.send_text(json.dumps(p_build_status_frame()))
     except WebSocketDisconnect:
         pass
     finally:
@@ -353,7 +338,7 @@ async def websocket_runtime_logs(websocket: WebSocket, workspace_id: str):
 
 @app.websocket("/ws/dashboard")
 async def websocket_dashboard(websocket: WebSocket):
-    if not _ws_auth_ok(websocket):
+    if not p_ws_auth_ok(websocket):
         return
     await ws_manager.connect_global(websocket)
     try:
@@ -363,7 +348,13 @@ async def websocket_dashboard(websocket: WebSocket):
             event = msg.get("event")
             payload = msg.get("data", {})
             
-            if event == "agent:approval_response":
+            if event == "client:ping":
+                # No pong here meant the client heartbeat force-closed this socket every 35s, forever.
+                await websocket.send_text(json.dumps({
+                    "event": "server:pong",
+                    "data": {"nonce": payload.get("nonce")},
+                }))
+            elif event == "agent:approval_response":
                 from backend.apps.agents.agent_manager import agent_manager
                 agent_manager.handle_approval(payload.get("request_id"), {
                     "behavior": payload.get("behavior", "deny"),
@@ -376,8 +367,40 @@ async def websocket_dashboard(websocket: WebSocket):
                     payload.get("request_id", ""),
                     payload,
                 )
+            elif event == "dashboard:active":
+                dash_id = payload.get("dashboard_id")
+                if dash_id:
+                    ws_manager.set_active_dashboard(websocket, dash_id)
     except WebSocketDisconnect:
         ws_manager.disconnect_global(websocket)
+
+
+@app.websocket("/ws/electron-main")
+async def websocket_electron_main(websocket: WebSocket):
+    """The Electron MAIN process (not the renderer) attaches here to serve partition-cookie
+    reads for the session-borrow bridge. Main doesn't throttle when the window is backgrounded,
+    so cookie reads over this socket don't hit the renderer's intermittent-timeout problem."""
+    if not p_ws_auth_ok(websocket):
+        return
+    await ws_manager.connect_main(websocket)
+    try:
+        while True:
+            msg = json.loads(await websocket.receive_text())
+            if msg.get("event") == "browser:result":
+                ws_manager.resolve_browser_command(msg.get("data", {}).get("request_id", ""), msg.get("data", {}))
+    except WebSocketDisconnect:
+        ws_manager.disconnect_main(websocket)
+
+
+@app.get("/api/dev/token")
+async def dev_token():
+    """Hand the per-install token to the dev frontend, which has no Electron
+    preload to read it from. Disabled in packaged builds (the preload exists
+    there); localhost binding is the only thing gating it in dev."""
+    if os.environ.get("OPENSWARM_PACKAGED") == "1":
+        return JSONResponse({"error": "not available"}, status_code=404)
+    from backend.auth import get_auth_token
+    return JSONResponse({"token": get_auth_token()})
 
 
 @app.post("/api/browser/command")
@@ -401,7 +424,7 @@ async def browser_command(request: Request):
 @app.get("/api/subscriptions/pending/{state}")
 async def subscriptions_pending(state: str):
     """Return pending OAuth data for a state param. Called by 9Router's callback page."""
-    pending = _pending_oauth.get(state)
+    pending = pending_oauth.get(state)
     if not pending:
         return JSONResponse({"error": "not found"}, status_code=404,
                            headers={"Access-Control-Allow-Origin": "*"})
@@ -412,12 +435,12 @@ async def subscriptions_pending(state: str):
     }, headers={"Access-Control-Allow-Origin": "*"})
 
 
-_SUCCESS_HTML = (
+P_SUCCESS_HTML = (
     '<html><body style="background:#1a1a1a;color:#fff;display:flex;align-items:center;justify-content:center;height:100vh;font-family:sans-serif">'
     '<div style="text-align:center">'
     '<div style="width:64px;height:64px;border-radius:50%;background:#22c55e20;display:flex;align-items:center;justify-content:center;margin:0 auto 16px;font-size:32px">&#10003;</div>'
     '<h2 style="margin:0 0 8px">Connected!</h2>'
-    '<p style="color:#888;margin:0">You can close this window</p>'
+    '<p style="color:#888;margin:0">You can close this tab, and any other login tab still open.</p>'
     '</div>'
     '<script>setTimeout(()=>window.close(),1500)</script>'
     '</body></html>'
@@ -430,10 +453,10 @@ async def subscriptions_callback(request: Request):
 
     Must be idempotent: the browser can legitimately hit this URL more than
     once (Chrome prefetch, user refresh, Google retrying a slow first
-    redirect). The first call consumes `_pending_oauth[state]`, so a second
+    redirect). The first call consumes `pending_oauth[state]`, so a second
     call would otherwise render a misleading "Session expired" even though
     the connection is already saved. To handle that, we track recently-
-    completed state values in `_completed_oauth` and return the success
+    completed state values in `completed_oauth` and return the success
     page whenever we see a duplicate.
     """
     code = request.query_params.get("code", "")
@@ -441,22 +464,16 @@ async def subscriptions_callback(request: Request):
     error = request.query_params.get("error", "")
 
     if error:
-        # Escape both inputs — `error_description` and `error` are attacker-
-        # controllable query params and the endpoint is auth-exempt, so an
-        # unescaped interpolation here is a reflected XSS in the localhost
-        # origin (loadable inside the Electron app context, where same-origin
-        # JS has access to the install token).
+        # Escape both inputs, `error_description` and `error` are attacker- controllable query params and the endpoint is auth-exempt, so an unescaped interpolation here is a reflected XSS in the localhost origin (loadable inside the Electron app context, where same-origin JS has access to the install token).
         desc = html.escape(request.query_params.get("error_description", error))
         return HTMLResponse(f'<html><body style="background:#1a1a1a;color:#fff;display:flex;align-items:center;justify-content:center;height:100vh;font-family:sans-serif"><div style="text-align:center"><h2>Authorization failed</h2><p style="color:#888">{desc}</p></div></body></html>')
 
-    pending = _pending_oauth.pop(state, None)
+    pending = pending_oauth.pop(state, None)
     if not pending:
-        # Either a duplicate callback for a state we've already exchanged,
-        # or a truly stale state. Duplicates are the expected case —
-        # Chrome's prefetcher and some extensions speculatively GET URLs.
-        if state and state in _completed_oauth:
+        # Either a duplicate callback for a state we've already exchanged, or a truly stale state. Duplicates are the expected case: Chrome's prefetcher and some extensions speculatively GET URLs.
+        if state and state in completed_oauth:
             logger.info(f"Duplicate OAuth callback for state {state[:8]}... (already completed)")
-            return HTMLResponse(_SUCCESS_HTML)
+            return HTMLResponse(P_SUCCESS_HTML)
         logger.warning(f"OAuth callback with unknown state {state[:8] if state else '(empty)'}...")
         return HTMLResponse('<html><body style="background:#1a1a1a;color:#fff;display:flex;align-items:center;justify-content:center;height:100vh;font-family:sans-serif"><div style="text-align:center"><h2>Session expired</h2><p style="color:#888">Please try connecting again.</p></div></body></html>')
 
@@ -465,16 +482,19 @@ async def subscriptions_callback(request: Request):
         await exchange_oauth(pending["provider"], code, pending["redirect_uri"], pending["code_verifier"], state)
     except Exception as e:
         logger.warning(f"OAuth exchange failed for provider={pending.get('provider')}: {e}")
-        # Escape the exception message — upstream OAuth provider errors can
-        # echo back attacker-influenced strings (e.g. error_description from
-        # the original request URL), and this response is rendered in the
-        # localhost origin.
+        # Escape the exception message, upstream OAuth provider errors can echo back attacker-influenced strings (e.g. error_description from the original request URL), and this response is rendered in the localhost origin.
         safe_e = html.escape(str(e))
         return HTMLResponse(f'<html><body style="background:#1a1a1a;color:#fff;display:flex;align-items:center;justify-content:center;height:100vh;font-family:sans-serif"><div style="text-align:center"><h2>Connection failed</h2><p style="color:#888">{safe_e}</p></div></body></html>')
 
-    _mark_oauth_completed(state)
+    mark_oauth_completed(state)
     logger.info(f"OAuth exchange succeeded for provider={pending.get('provider')}")
-    return HTMLResponse(_SUCCESS_HTML)
+    # A connected subscription takes precedence over the free trial right away.
+    try:
+        from backend.apps.subscription.free_trial import clear_free_trial_on_connect
+        await clear_free_trial_on_connect()
+    except Exception:
+        pass
+    return HTMLResponse(P_SUCCESS_HTML)
 
 
 @app.post("/api/browser-agent/run")
@@ -482,11 +502,12 @@ async def browser_agent_run(request: Request):
     """Run one or more browser sub-agents in parallel.
     Called by the browser_agent_mcp_server stdio subprocess."""
     from backend.apps.settings.settings import load_settings
-    from backend.apps.agents.browser_agent import run_browser_agents
+    from backend.apps.agents.browser.browser_agent import run_browser_agents
 
     body = await request.json()
     tasks = body.get("tasks", [])
-    model = body.get("model", "sonnet")
+    from backend.apps.settings.models import DEFAULT_MODEL
+    model = body.get("model", DEFAULT_MODEL)
     dashboard_id = body.get("dashboard_id", "")
     pre_selected_browser_ids = body.get("pre_selected_browser_ids", [])
     parent_session_id = body.get("parent_session_id", "")
@@ -504,6 +525,87 @@ async def browser_agent_run(request: Request):
     return JSONResponse({"results": results})
 
 
+# Allowlisted social platforms whose own-session MCP shims may borrow partition cookies. The allowlist is the real scope: even an authenticated localhost caller can only ever read these sites' cookies, never an arbitrary domain, so this can't become a general cookie-theft oracle.
+P_SESSION_COOKIE_DOMAINS = {"reddit.com", "x.com", "twitter.com", "tiktok.com"}
+
+# Per-domain "you're actually logged in" cookie(s). Presence of any = signed in; we check the
+# real session cookie, not just any cookie, so a logged-out visit doesn't read as connected.
+P_SESSION_AUTH_COOKIES = {
+    "reddit.com": ("reddit_session", "token_v2"),
+    "x.com": ("auth_token",),
+    "twitter.com": ("auth_token",),
+    "tiktok.com": ("sessionid", "sessionid_ss"),
+}
+
+
+async def p_read_session_cookies(domain: str) -> dict:
+    """Read a vetted platform's live partition cookies. Prefers the Electron MAIN bridge
+    (throttle-free) and falls back to the renderer when main hasn't attached or can't answer."""
+    if ws_manager.main_connection is not None:
+        result = await ws_manager.send_main_command(uuid4().hex, "get_session_cookies", {"domain": domain})
+        if not result.get("error"):
+            return result
+    return await ws_manager.send_browser_command(uuid4().hex, "get_session_cookies", "", {"domain": domain})
+
+
+@app.get("/api/browser-session/cookies")
+async def browser_session_cookies(domain: str = ""):
+    """Hand a vetted platform's live partition cookies + UA to its own-session MCP shim.
+
+    Auth is the standard localhost token (middleware). Cookies are read live from
+    Electron's persist:openswarm-browser partition and are never persisted server-side;
+    the shim talks to the site as the user's browser.
+    """
+    d = (domain or "").lower().strip().lstrip(".")
+    if d not in P_SESSION_COOKIE_DOMAINS:
+        return JSONResponse({"error": f"domain not allowed: {d or '(empty)'}", "cookies": []}, status_code=400)
+    result = await p_read_session_cookies(d)
+    if result.get("error"):
+        return JSONResponse({"error": result["error"], "cookies": []})
+    return JSONResponse({"cookies": result.get("cookies", []), "userAgent": result.get("userAgent", "")})
+
+
+@app.get("/api/browser-session/status")
+async def browser_session_status(domain: str = ""):
+    """Report whether the user is signed in to a vetted platform (has its real session cookie).
+
+    Drives the Actions-page 'Signed in / Not signed in' indicator for the session-borrow MCPs.
+    Same walls as the cookie bridge (auth middleware + allowlist); returns only a boolean, never
+    the cookies themselves.
+    """
+    d = (domain or "").lower().strip().lstrip(".")
+    if d not in P_SESSION_COOKIE_DOMAINS:
+        return JSONResponse({"error": f"domain not allowed: {d or '(empty)'}", "connected": False}, status_code=400)
+    result = await p_read_session_cookies(d)
+    if result.get("error"):
+        return JSONResponse({"connected": False, "error": result["error"]})
+    wanted = P_SESSION_AUTH_COOKIES.get(d, ())
+    names = {c.get("name") for c in result.get("cookies", []) if c.get("value")}
+    return JSONResponse({"connected": any(n in names for n in wanted), "domain": d})
+
+
+@app.post("/api/browser-session/action")
+async def browser_session_action(request: Request):
+    """Drive a vetted platform's own live browser card (navigate + JS) for its MCP shim's writes.
+
+    Same trust posture as the cookie bridge: localhost-token-gated (middleware) + the same
+    domain allowlist, and the renderer only ever runs the steps against a card the user
+    already has open on that domain (resolved by the webview's live URL; no such card, no
+    action). So an authenticated localhost caller can only drive these vetted sites' own
+    logged-in tabs, never an arbitrary origin.
+    """
+    body = await request.json()
+    d = (body.get("domain") or "").lower().strip().lstrip(".")
+    if d not in P_SESSION_COOKIE_DOMAINS:
+        return JSONResponse({"error": f"domain not allowed: {d or '(empty)'}"}, status_code=400)
+    steps = body.get("steps")
+    if not isinstance(steps, list) or not steps:
+        return JSONResponse({"error": "steps (a non-empty list) is required"}, status_code=400)
+    rid = uuid4().hex
+    result = await ws_manager.send_browser_command(rid, "perform_action", "", {"domain": d, "steps": steps})
+    return JSONResponse(result)
+
+
 @app.post("/api/mcp-meta/{action}")
 async def mcp_meta(action: str, request: Request):
     """Back the openswarm-mcp-meta stdio MCP server.
@@ -517,18 +619,13 @@ async def mcp_meta(action: str, request: Request):
         valid options instead of activating (anti-hallucination).
     """
     from backend.apps.agents.agent_manager import agent_manager
-    from backend.apps.tools_lib.tools_lib import _load_all as load_all_tools, _sanitize_server_name
+    from backend.apps.tools_lib.tools_lib import load_all_tools as load_all_tools, sanitize_server_name
 
     body = await request.json()
     parent_session_id = body.get("parent_session_id", "")
 
-    # Aliases that broaden the search corpus for common user intents. Without
-    # these, MCPSearch("email") fails to surface Google Workspace because
-    # the tool's stored description says "Gmail" not "email". Keys are
-    # sanitized server names; values are extra search-hint tokens appended
-    # to the haystack. Only generic synonyms — anything that's already in
-    # the description doesn't need to be listed.
-    _SERVER_SEARCH_ALIASES: dict[str, list[str]] = {
+    # Aliases that broaden the search corpus for common user intents. Without these, MCPSearch("email") fails to surface Google Workspace because the tool's stored description says "Gmail" not "email". Keys are sanitized server names; values are extra search-hint tokens appended to the haystack. Only generic synonyms, anything that's already in the description doesn't need to be listed.
+    P_SERVER_SEARCH_ALIASES: dict[str, list[str]] = {
         "google-workspace": [
             "email", "inbox", "mail", "gmail", "calendar", "schedule",
             "events", "drive", "docs", "sheets", "spreadsheet", "slides",
@@ -548,14 +645,13 @@ async def mcp_meta(action: str, request: Request):
         "youtube": ["video", "transcript", "channel"],
     }
 
-    def _connected_servers() -> list[dict]:
+    def p_connected_servers() -> list[dict]:
         out = []
         for t in load_all_tools():
             if not (t.mcp_config and t.enabled and t.auth_status in ("configured", "connected")):
                 continue
-            sanitized = _sanitize_server_name(t.name)
-            # Pull tool sub-action names from tool_permissions._tool_descriptions
-            # so MCPSearch can match against capability names (e.g. "send_email").
+            sanitized = sanitize_server_name(t.name)
+            # Pull tool sub-action names from tool_permissions._tool_descriptions so MCPSearch can match against capability names (e.g. "send_email").
             action_names: list[str] = []
             try:
                 td = (t.tool_permissions or {}).get("_tool_descriptions", {})
@@ -563,7 +659,7 @@ async def mcp_meta(action: str, request: Request):
                     action_names = [str(k) for k in td.keys() if not str(k).startswith("_")]
             except Exception:
                 pass
-            aliases = _SERVER_SEARCH_ALIASES.get(sanitized, [])
+            aliases = P_SERVER_SEARCH_ALIASES.get(sanitized, [])
             out.append({
                 "name": sanitized,
                 "description": (t.description or "").strip() or f"{t.name} integration",
@@ -572,27 +668,23 @@ async def mcp_meta(action: str, request: Request):
             })
         return out
 
-    def _strip_extras(s: dict) -> dict:
+    def p_strip_extras(s: dict) -> dict:
         return {k: v for k, v in s.items() if not k.startswith("_")}
 
     if action == "list":
-        servers = _connected_servers()
+        servers = p_connected_servers()
         session = agent_manager.sessions.get(parent_session_id) if parent_session_id else None
         active_set = set(session.active_mcps) if session else set()
-        active = [{**_strip_extras(s), "status": "active"} for s in servers if s["name"] in active_set]
-        available = [{**_strip_extras(s), "status": "available"} for s in servers if s["name"] not in active_set]
+        active = [{**p_strip_extras(s), "status": "active"} for s in servers if s["name"] in active_set]
+        available = [{**p_strip_extras(s), "status": "available"} for s in servers if s["name"] not in active_set]
         return JSONResponse({"active": active, "available": available})
 
     if action == "search":
         query = (body.get("query") or "").strip().lower()
-        servers = _connected_servers()
+        servers = p_connected_servers()
         session = agent_manager.sessions.get(parent_session_id) if parent_session_id else None
         active_set = set(session.active_mcps) if session else set()
-        # Ranking: substring hits across name+description+sub-tool names+
-        # generic-purpose aliases. The aliases are what let "email" match
-        # google-workspace even though the description says "Gmail".
-        # Active-first tiebreak so the model prefers servers it has already
-        # activated when both score equally.
+        # Ranking: substring hits across name+description+sub-tool names+ generic-purpose aliases. The aliases are what let "email" match google-workspace even though the description says "Gmail". Active-first tiebreak so the model prefers servers it has already activated when both score equally.
         scored: list[tuple[int, dict]] = []
         for s in servers:
             extras = s.get("_search_extras", "")
@@ -600,9 +692,7 @@ async def mcp_meta(action: str, request: Request):
             score = 0
             for tok in query.split():
                 if tok and tok in hay:
-                    # Hits in the canonical name count more; alias hits
-                    # count once so a "drive" query doesn't beat the actual
-                    # Drive tool description.
+                    # Hits in the canonical name count more; alias hits count once so a "drive" query doesn't beat the actual Drive tool description.
                     if tok in s["name"]:
                         score += 2
                     elif tok in s["description"].lower():
@@ -610,7 +700,7 @@ async def mcp_meta(action: str, request: Request):
                     else:
                         score += 1
             if score:
-                annotated = {**_strip_extras(s), "status": "active" if s["name"] in active_set else "available"}
+                annotated = {**p_strip_extras(s), "status": "active" if s["name"] in active_set else "available"}
                 scored.append((score, annotated))
         scored.sort(key=lambda t: (-t[0], 0 if t[1]["status"] == "active" else 1, t[1]["name"]))
         matches = [s for _, s in scored[:5]]
@@ -627,7 +717,7 @@ async def mcp_meta(action: str, request: Request):
         if not session:
             return JSONResponse({"error": "session not found"}, status_code=404)
 
-        servers = _connected_servers()
+        servers = p_connected_servers()
         valid_names = {s["name"] for s in servers}
         if server_name not in valid_names:
             return JSONResponse({"status": "unknown_server", "available": sorted(valid_names)})
@@ -637,19 +727,9 @@ async def mcp_meta(action: str, request: Request):
 
         session.active_mcps.append(server_name)
         session.needs_fork = True
-        # When the session has prior turns, fork_session alone won't
-        # make the bundled CLI re-read mcp_servers — the transport
-        # snapshot at launch time is what serves tool schemas. Force a
-        # full fresh-session restart so the next turn rebuilds with the
-        # newly-activated server in its mcp_servers dict from scratch.
-        # First-turn activations don't need this (the SDK session hasn't
-        # locked in yet). One-time ~200-400ms cold start on the auto-
-        # continuation turn that fires right after this anyway.
-        if session.sdk_session_id:
-            session.needs_fresh_session = True
         try:
-            from backend.apps.agents.ws_manager import ws_manager as _ws
-            await _ws.send_to_session(parent_session_id, "agent:status", {
+            from backend.apps.agents.core.ws_manager import ws_manager as p_ws
+            await p_ws.send_to_session(parent_session_id, "agent:status", {
                 "session_id": parent_session_id,
                 "status": session.status,
                 "session": session.model_dump(mode="json"),
@@ -658,27 +738,13 @@ async def mcp_meta(action: str, request: Request):
             logger.exception("Failed to broadcast post-activate session status")
         pass  # MCP activation captured via session dump on close
 
-        # Auto-continue: flag the session so that after its current turn
-        # ends (which is the turn that contains this MCPActivate tool
-        # call), the agent loop dispatches a synthetic "continue" turn
-        # with the freshly-activated tools available. Race-free — read
-        # at the natural turn-boundary inside _run_agent_loop instead of
-        # racing a background task against the turn's completion path.
-        # Turns the typical 3-prompt flow ("check email" → MCPActivate
-        # → "do it") into a 1-prompt flow.
+        # Auto-continue: flag the session so that after its current turn ends (which is the turn that contains this MCPActivate tool call), the agent loop dispatches a synthetic "continue" turn with the freshly-activated tools available. Race-free, read at the natural turn-boundary inside _run_agent_loop instead of racing a background task against the turn's completion path. Turns the typical 3-prompt flow ("check email" → MCPActivate → "do it") into a 1-prompt flow.
         session.pending_continuation = True
-        # Enumerate the just-activated server's callable tool names so the
-        # continuation turn can call them directly. Without this the model
-        # often burns a turn on tool-discovery guesses (Bash "mcp list",
-        # Ls /toolbox, ToolSearch fallbacks) before landing on the right
-        # mcp__server__action name. Cap at 16 + clip descriptions so the
-        # prompt stays bounded for kitchen-sink servers (google-workspace
-        # exposes ~30 tools). Best-effort; any lookup failure silently
-        # falls back to the same prompt this code shipped with before.
+        # Enumerate the just-activated server's callable tool names so the continuation turn can call them directly. Without this the model often burns a turn on tool-discovery guesses (Bash "mcp list", Ls /toolbox, ToolSearch fallbacks) before landing on the right mcp__server__action name. Cap at 16 + clip descriptions so the prompt stays bounded for kitchen-sink servers (google-workspace exposes ~30 tools). Best-effort; any lookup failure silently falls back to the same prompt this code shipped with before.
         tool_hint = ""
         try:
             for t in load_all_tools():
-                if _sanitize_server_name(t.name) != server_name:
+                if sanitize_server_name(t.name) != server_name:
                     continue
                 descs = (t.tool_permissions or {}).get("_tool_descriptions", {}) or {}
                 if not descs:
@@ -706,59 +772,177 @@ async def mcp_meta(action: str, request: Request):
     return JSONResponse({"error": f"unknown action: {action}"}, status_code=400)
 
 
-@app.post("/api/agents/sessions/{session_id}/compact")
-async def session_compact(session_id: str):
-    """Force a compaction pass on a session (Phase 2 /compact slash cmd).
+@app.post("/api/settings-meta/{action}")
+async def settings_meta(action: str, request: Request):
+    """Back the openswarm-settings-meta stdio MCP server (agent-editable Settings).
 
-    Cheap programmatic summarization (no aux LLM call), so it's safe to
-    invoke at any time. Sets needs_fork=True so the next turn rebuilds
-    options and ships the compacted prefix.
+    Actions:
+      - read: the full settings object with every secret redacted to
+        configured/not (never the value), so an always-on read is never an
+        exfiltration path.
+      - write: apply a field -> value map. Three things can't be written, in
+        priority order: an unknown field (reported, not invented), a server-owned
+        subscription/connection field (managed by its dedicated flow), and the
+        credential powering THIS run (the no-suicide rule, enforced structurally
+        via resolve_powering_credential). Everything else is applied through the
+        same path PUT /api/settings uses, so 9router reconciliation and the
+        server-owned restore behave identically.
     """
+    from backend.apps.settings.store import load_settings
+    from backend.apps.settings.models import AppSettings
+    from backend.apps.settings.redaction import redact_settings
+    from backend.apps.settings.settings import SERVER_OWNED_FIELDS, apply_settings_update, settings_write_lock
+    from backend.apps.agents.session_credential import (
+        ALL_API_KEY_FIELDS, PoweringCredential, resolve_powering_credential, write_would_suicide,
+    )
     from backend.apps.agents.agent_manager import agent_manager
-    from backend.apps.agents.ws_manager import ws_manager as _ws
-    session = agent_manager.sessions.get(session_id)
-    if not session:
-        return JSONResponse({"error": "session not found"}, status_code=404)
-    did_compact = agent_manager._maybe_compact(session, force=True)
-    session.needs_fork = True
-    await _ws.send_to_session(session_id, "agent:context_status", {
-        "session_id": session_id,
-        "reason": "compacted_manual" if did_compact else "noop",
-        "compacted_through_msg_id": session.compacted_through_msg_id,
-    })
-    return JSONResponse({"compacted": did_compact, "compacted_through_msg_id": session.compacted_through_msg_id})
+    from pydantic import ValidationError
+
+    body = await request.json()
+    parent_session_id = body.get("parent_session_id", "")
+
+    if action == "read":
+        return JSONResponse({"settings": redact_settings(load_settings().model_dump())})
+
+    if action == "write":
+        changes = body.get("changes")
+        if not isinstance(changes, dict) or not changes:
+            return JSONResponse({"error": "changes must be a non-empty object of field -> value"}, status_code=400)
+
+        valid_fields = set(AppSettings.model_fields.keys())
+        outcomes: dict[str, dict] = {}
+        # Serialize the read-modify-write: SettingsWrite goes through apply_settings_update, which awaits (so two autonomous agents would interleave and clobber each other's fields while BOTH got an "applied" result). The lock makes agent writes serial so the last load always sees the prior write. (Agent vs the renderer's own PUT stays the pre-existing full-object-replace race.)
+        async with settings_write_lock():
+            settings = load_settings()
+            session = agent_manager.sessions.get(parent_session_id) if parent_session_id else None
+            if session is not None:
+                powering = resolve_powering_credential(session.model, settings)
+            else:
+                # No live session to anchor the guard: fail safe, protect every credential.
+                powering = PoweringCredential(kind="unknown", provider="unknown", label="this run")
+
+            # The credential field(s) the second-wall restore in apply_settings_update must never let a write blank (independent of the per-field guard below).
+            if powering.kind == "unknown":
+                protect_fields = set(ALL_API_KEY_FIELDS)
+            elif powering.kind == "api_key" and powering.protected_field:
+                protect_fields = {powering.protected_field}
+            else:
+                protect_fields = set()
+
+            staged: dict = {}
+            for field, value in changes.items():
+                if field not in valid_fields:
+                    outcomes[field] = {"status": "unknown", "reason": "not a settings field"}
+                elif field in SERVER_OWNED_FIELDS:
+                    outcomes[field] = {"status": "refused", "reason": "managed by your subscription/connection; change it in the Subscription section"}
+                elif write_would_suicide(field, value, powering):
+                    outcomes[field] = {"status": "refused", "reason": f"would disconnect {powering.label}, which is powering this run"}
+                else:
+                    staged[field] = value
+
+            if staged:
+                merged = settings.model_dump()
+                merged.update(staged)
+                try:
+                    new_body = AppSettings(**merged)
+                except ValidationError as e:
+                    bad = {str(err["loc"][0]) for err in e.errors() if err.get("loc")}
+                    for f in bad & set(staged.keys()):
+                        outcomes[f] = {"status": "refused", "reason": "invalid value for this field"}
+                        staged.pop(f, None)
+                    new_body = None
+                    if staged:
+                        merged = settings.model_dump()
+                        merged.update(staged)
+                        new_body = AppSettings(**merged)
+                if staged and new_body is not None:
+                    try:
+                        await apply_settings_update(new_body, protect_fields=protect_fields)
+                        for f in staged:
+                            outcomes[f] = {"status": "applied"}
+                    except Exception as e:
+                        # Don't hand the agent an opaque 500; tell it which writes failed.
+                        for f in staged:
+                            outcomes[f] = {"status": "error", "reason": f"write failed: {e}"}
+
+        if any(o.get("status") == "applied" for o in outcomes.values()):
+            # An agent wrote settings (not the user via the modal), so nudge every open window to refetch instead of waiting for the next window-focus. Pure signal: the renderer refetches the authoritative state, so nothing (least of all a secret) needs to ride the broadcast.
+            from backend.apps.agents.core.ws_manager import ws_manager as p_wsm
+            await p_wsm.broadcast_global("settings:changed", {})
+
+        return JSONResponse({"outcomes": outcomes})
+
+    return JSONResponse({"error": f"unknown action: {action}"}, status_code=400)
 
 
-@app.post("/api/agents/sessions/{session_id}/clear")
-async def session_clear(session_id: str):
-    """Wipe the session's UI history AND its SDK convo state (/clear slash cmd, Reset history button)."""
-    from backend.apps.agents.agent_manager import agent_manager
-    from backend.apps.agents.ws_manager import ws_manager as _ws
-    from backend.apps.agents.models import MessageBranch
-    session = agent_manager.sessions.get(session_id)
-    if not session:
-        return JSONResponse({"error": "session not found"}, status_code=404)
-    session.sdk_session_id = None
-    session.active_mcps = []
-    session.compacted_through_msg_id = None
-    session.tokens = {"input": 0, "output": 0}
-    session.cost_usd = 0.0
-    session.needs_fork = False
-    session.messages = []
-    session.pending_approvals = []
-    session.branches = {"main": MessageBranch(id="main")}
-    session.active_branch_id = "main"
-    session.tool_group_meta = {}
-    await _ws.send_to_session(session_id, "agent:status", {
-        "session_id": session_id,
-        "status": session.status,
-        "session": session.model_dump(mode="json"),
-    })
-    await _ws.send_to_session(session_id, "agent:context_status", {
-        "session_id": session_id,
-        "reason": "cleared",
-    })
-    return JSONResponse({"cleared": True})
+
+
+@app.post("/api/spawn-agent/run")
+async def spawn_agent_run(request: Request):
+    """Spawn a fresh sub-agent session for the SpawnAgent tool.
+    Called by the spawn_agent_mcp_server stdio subprocess."""
+    body = await request.json()
+    prompt = body.get("prompt", "")
+    parent_session_id = body.get("parent_session_id", "")
+    dashboard_id = body.get("dashboard_id", "")
+    run_in_background = bool(body.get("run_in_background", False))
+
+    if not prompt:
+        return JSONResponse({"error": "prompt is required"}, status_code=400)
+    if not parent_session_id:
+        return JSONResponse({"error": "parent_session_id is required"}, status_code=400)
+
+    try:
+        from backend.apps.agents.agent_manager import agent_manager
+        result = await agent_manager.spawn_agent(
+            prompt=prompt,
+            parent_session_id=parent_session_id,
+            dashboard_id=dashboard_id or None,
+            run_in_background=run_in_background,
+        )
+        return JSONResponse(result)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=404)
+    except Exception as e:
+        logger.exception("spawn_agent_run failed")
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
+@app.post("/api/ui-requests/wait")
+async def ui_request_wait(request: Request):
+    """AskUI's blocking half: parks until the user answers the interactive component in the
+    transcript. Called by the show_ui_mcp_server stdio subprocess."""
+    body = await request.json()
+    session_id = str(body.get("session_id", ""))
+    component_id = str(body.get("component_id", ""))
+    timeout_s = float(body.get("timeout_s", 600) or 600)
+    if not session_id or not component_id:
+        return JSONResponse({"error": "session_id and component_id are required"}, status_code=400)
+    try:
+        from backend.apps.agents.ui_request_bridge import wait_for_ui_response
+        response = await wait_for_ui_response(session_id, component_id, timeout_s)
+        return JSONResponse({"ok": response is not None, "response": response})
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=429)
+    except Exception as e:
+        logger.exception("ui_request_wait failed")
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
+@app.post("/api/ui-requests/respond")
+async def ui_request_respond(request: Request):
+    """The user's answer from the rendered component; releases the matching parked wait."""
+    body = await request.json()
+    session_id = str(body.get("session_id", ""))
+    component_id = str(body.get("component_id", ""))
+    response = body.get("response")
+    if not session_id or not component_id or not isinstance(response, dict):
+        return JSONResponse({"error": "session_id, component_id and response object are required"}, status_code=400)
+    from backend.apps.agents.ui_request_bridge import respond_to_ui_request
+    outcome = respond_to_ui_request(session_id, component_id, response)
+    # A consumed/expired request is a normal outcome (replayed transcript, agent moved on), not an
+    # error; 200 + gone keeps Chromium's console free of red 404 noise while the UI shows its orphaned state.
+    return JSONResponse({"ok": outcome != "gone", "buffered": outcome == "buffered", "gone": outcome == "gone"})
 
 
 @app.post("/api/invoke-agent/run")
@@ -806,7 +990,7 @@ if __name__ == "__main__":
 
     import uvicorn.config
 
-    class _ReadyServer(uvicorn.Server):
+    class p_ReadyServer(uvicorn.Server):
         """Subclass that prints a machine-readable READY line on startup."""
         async def startup(self, sockets=None):
             await super().startup(sockets)
@@ -816,6 +1000,6 @@ if __name__ == "__main__":
         uvicorn.run("backend.main:app", host=args.host, port=args.port, reload=True)
     else:
         config = uvicorn.Config("backend.main:app", host=args.host, port=args.port)
-        server = _ReadyServer(config)
+        server = p_ReadyServer(config)
         import asyncio
         asyncio.run(server.serve())

@@ -27,7 +27,7 @@ async def subscription_lifespan():
 subscription = SubApp("subscription", subscription_lifespan)
 
 
-def _proxy_url() -> str:
+def p_proxy_url() -> str:
     """Cloud router base URL. Overridable per-user via settings, falling back
     to the module-default. No trailing slash."""
     settings_obj = load_settings()
@@ -36,12 +36,23 @@ def _proxy_url() -> str:
     return url.rstrip("/")
 
 
-async def _clear_subscription(settings_obj, *, drop_bearer: bool = True) -> None:
+async def p_sync_pro_routing(settings_obj) -> None:
+    """Mirror connection state into 9Router's Claude lane (WebSearch on
+    non-Claude primaries). PUT /api/settings no longer carries these fields,
+    so the state-change endpoints here are the only trigger left."""
+    try:
+        from backend.apps.nine_router import sync_pro_routing
+        await sync_pro_routing(settings_obj)
+    except Exception as e:
+        logger.debug("pro routing sync skipped: %s", e)
+
+
+async def p_clear_subscription(settings_obj, *, drop_bearer: bool = True) -> None:
     """Revert to own_key mode and drop OpenSwarm Pro routing state.
 
     `drop_bearer=True` (the default) is the original behavior, used when the
     cloud reports the bearer as revoked (401) or the subscription as past its
-    grace period (402) — the bearer is dead so we have to clear it.
+    grace period (402); the bearer is dead so we have to clear it.
 
     `drop_bearer=False` is used by the explicit user-initiated /disconnect
     endpoint: the bearer still authenticates the user's account at api.me
@@ -56,16 +67,17 @@ async def _clear_subscription(settings_obj, *, drop_bearer: bool = True) -> None
     settings_obj.openswarm_subscription_expires = None
     settings_obj.openswarm_usage_cached = None
     await save_settings_async(settings_obj)
-    _sync_subscription_identity(settings_obj)
+    p_sync_subscription_identity(settings_obj)
+    await p_sync_pro_routing(settings_obj)
 
 
-def _sync_subscription_identity(settings_obj) -> None:
+def p_sync_subscription_identity(settings_obj) -> None:
     """Push the installation's current subscription state into service-sync person
     properties so every event from this user is segmentable by plan /
-    paying-vs-free. Safe to call from hot paths — service-sync is fire-and-forget
+    paying-vs-free. Safe to call from hot paths; service-sync is fire-and-forget
     and swallows errors internally."""
     try:
-        from backend.apps.service.client import identify as _identify
+        from backend.apps.service.client import identify as p_identify
     except Exception:
         return
     mode = getattr(settings_obj, "connection_mode", "own_key")
@@ -81,14 +93,12 @@ def _sync_subscription_identity(settings_obj) -> None:
     if is_paying and expires:
         props["subscription_expires"] = expires
     try:
-        _identify(props)
+        p_identify(props)
     except Exception as e:
         logger.debug("identify sync failed: %s", e)
 
 
-# ---------------------------------------------------------------------------
-# POST /api/subscription/activate
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------- POST /api/subscription/activate ---------------------------------------------------------------------------
 
 class ActivateRequest(BaseModel):
     token: str
@@ -107,7 +117,7 @@ async def activate(body: ActivateRequest):
     if not body.token or len(body.token) < 16:
         raise HTTPException(status_code=400, detail="Invalid token")
 
-    proxy = _proxy_url()
+    proxy = p_proxy_url()
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             r = await client.get(
@@ -130,8 +140,7 @@ async def activate(body: ActivateRequest):
 
     me = r.json()
 
-    # Persist to settings. Prefer cloud-reported values; fall back to the
-    # deep-link's own fields if cloud is sparse.
+    # Persist to settings. Prefer cloud-reported values; fall back to the deep-link's own fields if cloud is sparse.
     settings_obj = load_settings()
     settings_obj.connection_mode = "openswarm-pro"
     settings_obj.openswarm_bearer_token = body.token
@@ -154,13 +163,12 @@ async def activate(body: ActivateRequest):
         settings_obj.openswarm_usage_cached = usage
 
     await save_settings_async(settings_obj)
-    _sync_subscription_identity(settings_obj)
+    p_sync_subscription_identity(settings_obj)
+    await p_sync_pro_routing(settings_obj)
     return {"ok": True, "plan": settings_obj.openswarm_subscription_plan}
 
 
-# ---------------------------------------------------------------------------
-# GET /api/subscription/status
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------- GET /api/subscription/status ---------------------------------------------------------------------------
 
 @subscription.router.get("/status")
 async def status():
@@ -178,16 +186,14 @@ async def status():
             "connection_mode": mode,
         }
 
-    # Best-effort live fetch — surface stale cache if cloud is unreachable.
-    # Network errors leave upstream_code=None so we keep the cached state;
-    # only explicit 401/402 from the cloud trigger a local clear.
+    # Best-effort live fetch; surface stale cache if cloud is unreachable. Network errors leave upstream_code=None so we keep the cached state; only explicit 401/402 from the cloud trigger a local clear.
     live_usage = None
     live_status = None
     upstream_code: Optional[int] = None
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
             r = await client.get(
-                f"{_proxy_url()}/api/me",
+                f"{p_proxy_url()}/api/me",
                 headers={"Authorization": f"Bearer {bearer}"},
             )
         upstream_code = r.status_code
@@ -202,12 +208,9 @@ async def status():
     except httpx.HTTPError as e:
         logger.debug("subscription/status live fetch failed: %s", e)
 
-    # Cloud says the bearer is gone (401) or the sub is past its grace
-    # period (402) — drop local credentials so the desktop stops routing
-    # through a dead subscription. Settings UI sees connected=False and
-    # falls back to the Subscribe CTA; chat reverts to own_key routing.
+    # Cloud says the bearer is gone (401) or the sub is past its grace period (402); drop local credentials so the desktop stops routing through a dead subscription. Settings UI sees connected=False and falls back to the Subscribe CTA; chat reverts to own_key routing.
     if upstream_code in (401, 402):
-        await _clear_subscription(settings_obj)
+        await p_clear_subscription(settings_obj)
         return {
             "connected": False,
             "connection_mode": "own_key",
@@ -225,9 +228,7 @@ async def status():
     }
 
 
-# ---------------------------------------------------------------------------
-# POST /api/subscription/sync
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------- POST /api/subscription/sync ---------------------------------------------------------------------------
 
 @subscription.router.post("/sync")
 async def sync():
@@ -237,38 +238,35 @@ async def sync():
     state forever.
 
     No-op when not in openswarm-pro mode. Best-effort: network failures are
-    swallowed — the caller still gets a 200 with whatever local state we
+    swallowed; the caller still gets a 200 with whatever local state we
     already had."""
-    # Lazy-import the service-sync helper so subscription/router doesn't pay the
-    # cost when analytics are disabled.
-    from backend.apps.service.client import sync as _sync
+    # Lazy-import the service-sync helper so subscription/router doesn't pay the cost when analytics are disabled.
+    from backend.apps.service.client import sync as p_sync
 
     settings_obj = load_settings()
     bearer = getattr(settings_obj, "openswarm_bearer_token", None)
     mode = getattr(settings_obj, "connection_mode", "own_key")
 
     if mode != "openswarm-pro" or not bearer:
-        _sync(settings_obj.model_dump())
+        p_sync(settings_obj.model_dump())
         return {"ok": True, "synced": False, "connection_mode": mode}
 
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             r = await client.post(
-                f"{_proxy_url()}/api/subscription/sync",
+                f"{p_proxy_url()}/api/subscription/sync",
                 headers={"Authorization": f"Bearer {bearer}"},
             )
     except httpx.HTTPError as e:
         logger.debug("subscription/sync live fetch failed: %s", e)
-        _sync(settings_obj.model_dump())
+        p_sync(settings_obj.model_dump())
         return {"ok": True, "synced": False, "reason": "network"}
 
-    # Same 401/402 handling as /status: if Stripe-side reconciliation proves
-    # the bearer is dead or the sub expired, clear local state so the app
-    # reverts to own_key instead of hammering a useless token.
+    # Same 401/402 handling as /status: if Stripe-side reconciliation proves the bearer is dead or the sub expired, clear local state so the app reverts to own_key instead of hammering a useless token.
     if r.status_code in (401, 402):
-        await _clear_subscription(settings_obj)
+        await p_clear_subscription(settings_obj)
         reason = "revoked" if r.status_code == 401 else "expired"
-        _sync(settings_obj.model_dump())
+        p_sync(settings_obj.model_dump())
         return {
             "ok": True,
             "synced": False,
@@ -278,15 +276,14 @@ async def sync():
 
     if r.status_code != 200:
         logger.debug("subscription/sync got %s from cloud: %s", r.status_code, r.text[:200])
-        _sync(settings_obj.model_dump())
+        p_sync(settings_obj.model_dump())
         return {"ok": True, "synced": False, "reason": "upstream"}
 
     data = r.json()
     cloud_plan = data.get("plan")
     period_end_ms = data.get("current_period_end")
 
-    # Only touch local fields the cloud explicitly confirmed — don't paper
-    # over missing keys with defaults that would downgrade an older record.
+    # Only touch local fields the cloud explicitly confirmed; don't paper over missing keys with defaults that would downgrade an older record.
     if cloud_plan:
         settings_obj.openswarm_subscription_plan = cloud_plan
     if isinstance(period_end_ms, (int, float)) and period_end_ms > 0:
@@ -295,8 +292,8 @@ async def sync():
             datetime.fromtimestamp(period_end_ms / 1000, tz=timezone.utc).isoformat()
         )
     await save_settings_async(settings_obj)
-    _sync_subscription_identity(settings_obj)
-    _sync(settings_obj.model_dump())
+    p_sync_subscription_identity(settings_obj)
+    p_sync(settings_obj.model_dump())
     return {
         "ok": True,
         "synced": bool(data.get("synced")),
@@ -306,9 +303,7 @@ async def sync():
     }
 
 
-# ---------------------------------------------------------------------------
-# POST /api/subscription/portal
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------- POST /api/subscription/portal ---------------------------------------------------------------------------
 
 @subscription.router.post("/portal")
 async def portal():
@@ -321,7 +316,7 @@ async def portal():
 
     async with httpx.AsyncClient(timeout=10.0) as client:
         r = await client.post(
-            f"{_proxy_url()}/api/billing/portal",
+            f"{p_proxy_url()}/api/billing/portal",
             headers={"Authorization": f"Bearer {bearer}"},
         )
     if r.status_code >= 400:
@@ -330,9 +325,25 @@ async def portal():
     return {"url": data.get("url")}
 
 
-# ---------------------------------------------------------------------------
-# POST /api/subscription/disconnect
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------- Free zero-config trial ---------------------------------------------------------------------------
+
+@subscription.router.post("/free-trial/mint")
+async def free_trial_mint():
+    """Renderer calls this on launch when no model is connected. Mints (or
+    re-fetches) the machine's grant and arms free-trial mode if runs remain.
+    Best-effort: never raises, returns {armed: false, reason} on any miss."""
+    from backend.apps.subscription.free_trial import arm_free_trial
+    return await arm_free_trial(load_settings())
+
+
+@subscription.router.post("/free-trial/status")
+async def free_trial_status():
+    """Refresh remaining free runs from the cloud (drives the onboarding nudge)."""
+    from backend.apps.subscription.free_trial import refresh_free_trial
+    return await refresh_free_trial(load_settings())
+
+
+# --------------------------------------------------------------------------- POST /api/subscription/disconnect ---------------------------------------------------------------------------
 
 @subscription.router.post("/disconnect")
 async def disconnect():
@@ -341,5 +352,5 @@ async def disconnect():
     does NOT sign the user out of OpenSwarm (use /api/auth/signout for that).
     Useful when a user wants to temporarily route through their own API key
     without losing their account state."""
-    await _clear_subscription(load_settings(), drop_bearer=False)
+    await p_clear_subscription(load_settings(), drop_bearer=False)
     return {"ok": True}

@@ -4,7 +4,6 @@ import Typography from '@mui/material/Typography';
 import IconButton from '@mui/material/IconButton';
 import Button from '@mui/material/Button';
 import Tooltip from '@mui/material/Tooltip';
-import Fab from '@mui/material/Fab';
 import AutoFixHighIcon from '@mui/icons-material/AutoFixHigh';
 import CloseIcon from '@mui/icons-material/Close';
 import MinimizeIcon from '@mui/icons-material/Remove';
@@ -15,7 +14,7 @@ import { useAppDispatch, useAppSelector } from '@/shared/hooks';
 import { createDraftSession, removeDraftSession } from '@/shared/state/agentsSlice';
 import { createSkill } from '@/shared/state/skillsSlice';
 import AgentChat from '../AgentChat/AgentChat';
-import { ContextPath } from '@/app/components/DirectoryBrowser';
+import { ContextPath } from '@/app/components/editor/DirectoryBrowser';
 import { API_BASE } from '@/shared/config';
 
 const SKILLS_WORKSPACE_API = `${API_BASE}/skills`;
@@ -103,9 +102,7 @@ const SkillBuilderChat: React.FC<SkillBuilderChatProps> = ({ onSkillPreview, onS
     [workspacePath],
   );
 
-  // Honor Settings → default_model + default_thinking_level. createDraftSession's
-  // hardcoded 'sonnet' / undefined-thinking would otherwise win and force every
-  // Skill Builder draft onto Sonnet + Auto thinking.
+  // Honor settings default_model + default_thinking_level; createDraftSession's hardcoded sonnet/auto would otherwise override.
   const defaultModel = useAppSelector((s) => s.settings.data.default_model);
   const defaultThinkingLevel = useAppSelector((s) => s.settings.data.default_thinking_level);
   const settingsLoaded = useAppSelector((s) => s.settings.loaded);
@@ -116,7 +113,6 @@ const SkillBuilderChat: React.FC<SkillBuilderChatProps> = ({ onSkillPreview, onS
     const wsId = `skill-ws-${Date.now().toString(36)}`;
     setStableWorkspaceId(wsId);
 
-    // Resolve provider from the model registry (mirrors ChatInput.tsx provider map).
     const PROVIDER_MAP: Record<string, string> = {
       anthropic: 'anthropic',
       'openswarm pro': 'anthropic',
@@ -168,13 +164,12 @@ const SkillBuilderChat: React.FC<SkillBuilderChatProps> = ({ onSkillPreview, onS
 
   useEffect(() => {
     if (draftCreated.current) return;
-    // Wait for settings + model registry so we don't snapshot stale 'sonnet'.
+    // Wait for settings + model registry; otherwise we'd snapshot stale sonnet.
     if (!settingsLoaded || !modelsLoaded) return;
     draftCreated.current = true;
     initSession();
   }, [initSession, settingsLoaded, modelsLoaded]);
 
-  // Poll workspace for updates
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const lastPollRef = useRef<string>('');
 
@@ -200,7 +195,7 @@ const SkillBuilderChat: React.FC<SkillBuilderChatProps> = ({ onSkillPreview, onS
         setCurrentPreview(preview);
         onSkillPreview(preview);
       }
-    } catch { /* ignore polling errors */ }
+    } catch {}
   }, [stableWorkspaceId, onSkillPreview]);
 
   useEffect(() => {
@@ -212,7 +207,6 @@ const SkillBuilderChat: React.FC<SkillBuilderChatProps> = ({ onSkillPreview, onS
     };
   }, [expanded, pollWorkspace]);
 
-  // Final poll when agent finishes
   const prevAgentActive = useRef(false);
   useEffect(() => {
     if (prevAgentActive.current && !isAgentActive) {
@@ -260,30 +254,7 @@ const SkillBuilderChat: React.FC<SkillBuilderChatProps> = ({ onSkillPreview, onS
     draftCreated.current = true;
   };
 
-  if (!expanded) {
-    return (
-      <Tooltip title="Build skill with AI" placement="left">
-        <Fab
-          onClick={() => setExpanded(true)}
-          data-onboarding="skill-builder-fab"
-          sx={{
-            position: 'absolute',
-            bottom: 24,
-            right: 24,
-            bgcolor: c.accent.primary,
-            color: '#fff',
-            '&:hover': { bgcolor: c.accent.pressed },
-            zIndex: 10,
-            width: 52,
-            height: 52,
-            boxShadow: c.shadow.lg,
-          }}
-        >
-          <AutoFixHighIcon />
-        </Fab>
-      </Tooltip>
-    );
-  }
+  if (!expanded) return null;
 
   return (
     <Box
@@ -303,7 +274,6 @@ const SkillBuilderChat: React.FC<SkillBuilderChatProps> = ({ onSkillPreview, onS
         overflow: 'hidden',
       }}
     >
-      {/* Left resize handle */}
       <Box
         onPointerDown={(e) => onResizeStart('left', e)}
         onPointerMove={onResizeMove}
@@ -321,7 +291,6 @@ const SkillBuilderChat: React.FC<SkillBuilderChatProps> = ({ onSkillPreview, onS
           '&:hover::after, &:active::after': { bgcolor: c.accent.primary },
         }}
       />
-      {/* Top resize handle */}
       <Box
         onPointerDown={(e) => onResizeStart('top', e)}
         onPointerMove={onResizeMove}
@@ -339,7 +308,6 @@ const SkillBuilderChat: React.FC<SkillBuilderChatProps> = ({ onSkillPreview, onS
           '&:hover::after, &:active::after': { bgcolor: c.accent.primary },
         }}
       />
-      {/* Top-left corner resize handle */}
       <Box
         onPointerDown={(e) => onResizeStart('corner', e)}
         onPointerMove={onResizeMove}
@@ -351,7 +319,6 @@ const SkillBuilderChat: React.FC<SkillBuilderChatProps> = ({ onSkillPreview, onS
         }}
       />
 
-      {/* Header */}
       <Box
         sx={{
           display: 'flex',
@@ -366,7 +333,7 @@ const SkillBuilderChat: React.FC<SkillBuilderChatProps> = ({ onSkillPreview, onS
         }}
       >
         <AutoFixHighIcon sx={{ fontSize: 18, color: c.accent.primary }} />
-        <Typography sx={{ fontSize: '0.85rem', fontWeight: 600, color: c.text.primary, flex: 1 }}>
+        <Typography sx={{ fontSize: '0.875rem', fontWeight: 600, color: c.text.primary, flex: 1 }}>
           Skill Builder
         </Typography>
 
@@ -381,7 +348,7 @@ const SkillBuilderChat: React.FC<SkillBuilderChatProps> = ({ onSkillPreview, onS
               bgcolor: c.accent.primary,
               '&:hover': { bgcolor: c.accent.pressed },
               textTransform: 'none',
-              fontSize: '0.72rem',
+              fontSize: '0.75rem',
               fontWeight: 600,
               px: 1.5,
               py: 0.25,
@@ -420,7 +387,6 @@ const SkillBuilderChat: React.FC<SkillBuilderChatProps> = ({ onSkillPreview, onS
         </Tooltip>
       </Box>
 
-      {/* Chat area */}
       <Box sx={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
         {effectiveSessionId ? (
           <AgentChat
@@ -431,7 +397,7 @@ const SkillBuilderChat: React.FC<SkillBuilderChatProps> = ({ onSkillPreview, onS
           />
         ) : (
           <Box sx={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            <Typography sx={{ color: c.text.ghost, fontSize: '0.85rem' }}>
+            <Typography sx={{ color: c.text.ghost, fontSize: '0.875rem' }}>
               Initializing skill builder...
             </Typography>
           </Box>

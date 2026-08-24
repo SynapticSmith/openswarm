@@ -1,323 +1,92 @@
-"""Per-workspace persistent backend runtime.
-
-Each App (workspace) has at most one long-running `backend.py` subprocess
-managed by `AppRuntime`. Lifetime is reference-counted via the module-level
-`manager` singleton: when the first ViewEditor / DashboardViewCard /
-TerminalPanel attaches to a workspace, the process is spawned; when the
-last detaches, it's terminated. Multiple subscribers share the same
-process and the same in-memory log ring buffer.
-
-This replaces the old one-shot `execute_backend_code` model for the
-"backend serves real HTTP endpoints" use case. The one-shot path stays
-around (see `executor.py`) for legacy `/api/outputs/execute` callers.
-"""
+"""Per-workspace persistent backend.py runtime; one AppRuntime per workspace, refcounted by manager singleton."""
 
 import asyncio
 import logging
 import os
-import signal
-import socket
-import subprocess
+import shutil
 import sys
+import time
 from collections import deque, OrderedDict
 from dataclasses import dataclass
 from typing import Callable, Optional
 
+
+def p_resolve_bash() -> str:
+    # Windows: Python's subprocess uses Windows-style PATH resolution and doesn't follow Git Bash's Unix-style entries like /mingw64/bin/..., so a bare "bash" call hits [WinError 2]. shutil.which goes through Windows PATHEXT lookup; fall back to the conventional Git for Windows install path so users without bash in their Windows PATH still work. POSIX: just return "bash" since the kernel finds it via PATH like any other exec.
+    found = shutil.which("bash")
+    if found:
+        return found
+    if sys.platform == "win32":
+        for candidate in (
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            r"C:\Program Files (x86)\Git\bin\bash.exe",
+        ):
+            if os.path.exists(candidate):
+                return candidate
+    return "bash"
+
+from backend.apps.outputs.runtime_proc import (
+    ERROR_PATTERNS,
+    FRONTEND_BIND_POLL_INTERVAL,
+    FRONTEND_BIND_TIMEOUT_SECONDS,
+    LOG_BUFFER_LINES,
+    IDLE_RUNTIME_TTL_S,
+    MAX_IDLE_RUNTIMES,
+    RECENT_ERRORS_MAX,
+    TERMINATE_GRACE_SECONDS,
+    background_priority_kwargs,
+    ensure_force_port_shim,
+    find_free_port,
+    is_new_mode,
+    is_port_free,
+    kill_descendant_tree,
+    read_env_value,
+    resume_process_tree,
+    suspend_process_tree,
+    write_env_value,
+)
+from backend.config.loop_local import loop_local
+from backend.config.paths import AUTH_TOKEN_FILE
+
 logger = logging.getLogger(__name__)
 
-# Recent log lines kept in memory per runtime. Lets a Terminal tab that
-# opens mid-session replay the context that was already printed instead
-# of seeing a blank pane. 2000 lines ≈ a few hundred KB at worst —
-# bounded and predictable.
-_LOG_BUFFER_LINES = 2000
+# Module-level lock so only ONE vite optimizeDeps runs at a time; must be acquired before manager.p_lock to avoid deadlock with manager.attach.
+get_vite_boot_lock = loop_local(asyncio.Lock)
 
-# Seconds to wait after SIGTERM before escalating to SIGKILL. Most
-# well-behaved Python servers shut down well under a second; this is the
-# upper bound before we move on so a wedged process can't block a
-# workspace tear-down forever.
-_TERMINATE_GRACE_SECONDS = 3
+# How often the manager stats each attached workspace for a restart sentinel; one stat/sec/runtime is noise.
+RESTART_SENTINEL_POLL_SECONDS = 1.0
 
-# How long we'll wait for Vite (or whatever frontend server bash run.sh
-# spawns) to bind on FRONTEND_PORT before giving up and reporting the
-# frontend as "not ready." Covers cold-start `npm install` (~60-90s on
-# typical hardware for the template's dependency set) plus the Vite
-# bind itself. After this we keep the runtime running — the user can
-# check the Terminal pane to see what went wrong — but stop blocking
-# the preview pane on a port that may never come up.
-_FRONTEND_BIND_TIMEOUT_SECONDS = 180
-# Drop from 0.5 → 0.08 because that 500ms window was ENTIRELY user-visible
-# preview latency — after Vite actually binds we'd wait up to half a second
-# before noticing and emitting runtime:status to the editor. 80ms TCP
-# probes are cheap (async open_connection on localhost, no DNS, no
-# handshake to a real upstream) and shave the perceived cold-start by
-# roughly half a second. The asyncio.open_connection call has its own
-# 500ms connect timeout for the failure case so a wedged listener won't
-# turn this into a tight CPU loop.
-_FRONTEND_BIND_POLL_INTERVAL = 0.08
-
-
-# Process-wide mutex that serializes new-mode workspace boots so only
-# ONE vite optimizeDeps run is in flight at a time. Acquired in
-# `AppRuntime.start` (new-mode branch only) BEFORE the run.sh spawn,
-# released by `_await_frontend_bind` the instant vite emits its
-# "frontend ready" log line — or by the timeout / failure paths.
-#
-# Why a module-level asyncio.Lock and not part of AppRuntimeManager:
-# the lock has to be acquired BEFORE the runtime is registered in
-# manager.runtimes (which happens inside manager.attach's own
-# `_lock`), and we can't hold both locks at once without inviting
-# deadlock. Lifting to the module keeps the two locks fully
-# independent — the manager lock guards the runtime dict, this one
-# guards "is anyone currently mid-MUI-bundle?"
-_vite_boot_lock = asyncio.Lock()
-
-# Number of idle (zero-attachment) runtimes the manager keeps alive in
-# its LRU before reaping the oldest. Trades memory for instant
-# switch-back: clicking a previously-opened App reattaches to an
-# already-running vite + uvicorn instead of paying the ~1-2s spawn
-# cost. Bumped beyond 1 because the typical "App Builder" user keeps
-# 2-3 in-progress apps and ping-pongs between them.
-_MAX_IDLE_RUNTIMES = 3
-
-# Cap on recent error lines kept per workspace runtime. The agent only
-# needs a snapshot of "what broke since my last write" — older errors
-# get dropped. 50 is enough to catch a babel error message + its stack
-# trace + a couple of related warnings without bloating the context.
-_RECENT_ERRORS_MAX = 50
-
-# Regex that matches lines we want to surface back to the agent. Picks
-# up the common JS/TS/Python build-error formats vite, babel, tsc, and
-# uvicorn emit. Kept narrow on purpose so routine info logs and
-# deprecation warnings don't pollute the agent's context.
-import re as _re
-_ERROR_PATTERNS = _re.compile(
-    r"(?:"
-    r"\[plugin:[^\]]+\]|"      # vite plugin errors
-    r"SyntaxError|"            # node / babel
-    r"Unexpected token|"       # babel / tsc parser
-    r"\berror TS\d+|"          # tsc diagnostics
-    r"ERROR\s+in\s|"           # webpack-style
-    r"Traceback \(most recent call last\)|"  # python
-    r"ModuleNotFoundError|"
-    r"ImportError|"
-    r"AttributeError:|"
-    r"Failed to compile|"
-    r"Cannot find module|"
-    r"Cannot resolve"
-    r")"
-)
-
-
-def _suspend_process_tree(proc: Optional[asyncio.subprocess.Process]) -> None:
-    """Send SIGSTOP to a workspace's subprocess so it consumes 0% CPU
-    while sitting in the LRU idle pool. The signal is delivered to the
-    PROCESS GROUP (negative PID) when the child is a session leader,
-    so vite + uvicorn + their npm/python subchildren all pause together.
-
-    No-op on Windows (SIGSTOP has no equivalent — the `OpenProcessToken` +
-    `NtSuspendProcess` route works but isn't worth the win32 surface
-    here; idle Windows runtimes just stay running, which is the current
-    behavior). Failures here are swallowed — if the process already died
-    a stop signal is meaningless."""
-    if proc is None or os.name == "nt":
-        return
-    try:
-        if proc.returncode is not None:
-            return
-        os.kill(proc.pid, signal.SIGSTOP)
-    except (ProcessLookupError, PermissionError, OSError):
-        # Already-dead or out-of-permission — both safe to ignore.
-        pass
-
-
-def _resume_process_tree(proc: Optional[asyncio.subprocess.Process]) -> None:
-    """SIGCONT a previously-suspended workspace process. Pair with
-    _suspend_process_tree. Microsecond cost; idempotent if the process
-    was never paused."""
-    if proc is None or os.name == "nt":
-        return
-    try:
-        if proc.returncode is not None:
-            return
-        os.kill(proc.pid, signal.SIGCONT)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
-
-
-def _background_priority_kwargs() -> dict:
-    """Return the kwargs that lower the spawned subprocess's OS priority
-    to a "background" level. On POSIX this is `preexec_fn=os.nice(10)`,
-    which sets the child's nice to +10 BEFORE exec (so the renice covers
-    the entire bash → vite + uvicorn process tree). On Windows it's
-    `creationflags=BELOW_NORMAL_PRIORITY_CLASS`. The OS scheduler then
-    yields workspace cycles to whichever agent or browser tab is in the
-    user's foreground, so an in-background app build doesn't starve a
-    live chat session.
-
-    We intentionally do NOT pass `start_new_session=True` here even
-    though it would defend against an errant `kill 0` inside the
-    workspace propagating into the OpenSwarm group: doing so also
-    detaches the workspace from the terminal's foreground process
-    group, so a user Ctrl+C only reaches OpenSwarm itself and the
-    cleanup path has to chase every workspace by hand. If that path
-    is even slightly slow or gets interrupted by a second Ctrl+C, the
-    workspace's uvicorn / vite leaks past shutdown and the next
-    `bash run.sh` hits Errno 48 on port 8324. The `kill 0` propagation
-    is fixed at its source in the workspace template's run.sh
-    (uses `kill_tree` on tracked PIDs, never `kill 0`)."""
-    if os.name == "nt":
-        # subprocess.BELOW_NORMAL_PRIORITY_CLASS == 0x4000
-        return {"creationflags": subprocess.BELOW_NORMAL_PRIORITY_CLASS}
-    return {"preexec_fn": lambda: os.nice(10)}
-
-
-def _find_free_port() -> int:
-    """Ask the kernel for an unused localhost port. There's a tiny race
-    between this socket closing and the backend re-binding, but we hand
-    each port to exactly one runtime so no caller competes for it, and
-    the kernel won't immediately recycle a freshly-closed port anyway."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def _kill_descendant_tree(pid: int, sig_name: str = "TERM") -> None:
-    """Recursively signal every descendant of `pid`, leaves-first. The
-    webapp template's run.sh installs `trap cleanup EXIT` (no TERM), so a
-    plain SIGTERM to the bash wrapper exits bash silently and leaves
-    vite/uvicorn grandchildren reparented to PID 1, squatting on the
-    workspace's ports. Walking the tree ourselves bypasses the template's
-    signal-handling habits entirely. POSIX uses `pgrep -P` to enumerate
-    direct children; Windows is covered by `taskkill /T /F` (job-object
-    walk). All failures are swallowed; missing PIDs mean the process
-    already exited, which is the desired state anyway."""
-    if os.name == "nt":
-        try:
-            subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-            )
-        except Exception:
-            pass
-        return
-    try:
-        out = subprocess.run(
-            ["pgrep", "-P", str(pid)],
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-        children = [int(p) for p in out.stdout.split() if p.strip().isdigit()]
-    except Exception:
-        children = []
-    for child in children:
-        _kill_descendant_tree(child, sig_name)
-    sig = getattr(signal, f"SIG{sig_name}", signal.SIGTERM)
-    for child in children:
-        try:
-            os.kill(child, sig)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-
-
-def _is_port_free(port: int) -> bool:
-    """True if nothing currently holds a TCP listener on 127.0.0.1:port.
-    Cheap kernel-probe; resolves on bind success. Used as the cross-session
-    safety net: if a prior OpenSwarm run left a ghost subprocess holding
-    the .env-persisted FRONTEND_PORT, we detect it here and reallocate
-    rather than handing run.sh a port that will EADDRINUSE."""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", port))
-        return True
-    except OSError:
-        return False
-
-
-def _write_env_value(env_path: str, key: str, value: str) -> None:
-    """Update KEY=VALUE in an existing `.env`, preserving every other
-    line. Creates the file if missing. Used when a persisted port collides
-    with a ghost from a prior session and we have to reallocate before
-    spawning run.sh."""
-    lines: list[str] = []
-    found = False
-    if os.path.exists(env_path):
-        try:
-            with open(env_path, encoding="utf-8") as f:
-                lines = f.readlines()
-        except Exception:
-            lines = []
-    for i, raw in enumerate(lines):
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        k = stripped.split("=", 1)[0].strip()
-        if k == key:
-            lines[i] = f"{key}={value}\n"
-            found = True
-            break
-    if not found:
-        if lines and not lines[-1].endswith("\n"):
-            lines[-1] = lines[-1] + "\n"
-        lines.append(f"{key}={value}\n")
-    try:
-        with open(env_path, "w", encoding="utf-8") as f:
-            f.writelines(lines)
-    except Exception:
-        logger.exception("failed writing %s=%s to %s", key, value, env_path)
-
-
-def _is_new_mode(workspace_path: str) -> bool:
-    """A workspace is "new-mode" (webapp-template scaffold) if it has a
-    `run.sh` at its root. Old-mode workspaces are flat `index.html`-only
-    apps that pre-date the template swap — they're served by OpenSwarm's
-    own `/api/outputs/workspace/{ws}/serve/...` FastAPI route and have an
-    optional `backend.py` we spawn directly.
-
-    Single-file probe so the check is cheap to call on every runtime
-    start, status query, and serve request."""
-    return os.path.isfile(os.path.join(workspace_path, "run.sh"))
-
-
-def _read_env_value(env_path: str, key: str) -> Optional[str]:
-    """Parse one value out of a workspace's `.env` without the cost of a
-    full subprocess-source. Strips quotes + trailing comments. Returns
-    None if the file or key is missing."""
-    if not os.path.exists(env_path):
-        return None
-    try:
-        with open(env_path, encoding="utf-8") as f:
-            for raw in f:
-                line = raw.strip()
-                if not line or line.startswith("#"):
-                    continue
-                if "=" not in line:
-                    continue
-                k, _, v = line.partition("=")
-                if k.strip() != key:
-                    continue
-                v = v.strip()
-                # Strip an inline `# comment`. Naive — bash semantics are
-                # more permissive, but values we write don't contain `#`.
-                if "#" in v:
-                    v = v.split("#", 1)[0].rstrip()
-                if (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")):
-                    v = v[1:-1]
-                return v
-    except Exception:
-        logger.exception("failed reading %s from %s", key, env_path)
-    return None
+# The agent-facing restart handshake: the workspace's restart.sh touches this and the manager restarts the runtime, so agents never need an API token to bounce their own app.
+RESTART_SENTINEL_NAME = "restart-requested"
 
 
 @dataclass
 class LogLine:
-    stream: str  # "stdout" | "stderr" | "runtime" (internal status lines)
+    stream: str  # "stdout" | "stderr" | "runtime" (internal) | "frontend[-warn|-error]" (webview console via the console-log beacon)
     text: str
 
 
+# Byte cap for the on-disk terminal tee; past this we rewrite the file from the ring buffer so an HMR-spammy session can't grow it unbounded.
+TERMINAL_LOG_MAX_BYTES = 4 * 1024 * 1024
+
+# Human/agent-facing prefixes for the terminal.log tee; mirrors the Terminal pane's labels so skill docs describe both with one vocabulary.
+TERMINAL_LOG_PREFIXES = {
+    "stdout": "[BACKEND]",
+    "stderr": "[BACKEND:stderr]",
+    "runtime": "[RUNTIME]",
+    "frontend": "[FRONTEND]",
+    "frontend-warn": "[FRONTEND:warn]",
+    "frontend-error": "[FRONTEND:error]",
+}
+
+
 LogSubscriber = Callable[[LogLine], None]
+
+
+def runtime_key(workspace_id: str, instance: int) -> str:
+    """Registry key for a workspace instance. Instance 1 keeps the bare workspace_id so every existing get()/attach() caller keeps addressing the primary."""
+    return workspace_id if instance <= 1 else f"{workspace_id}#{instance}"
 
 
 class AppRuntime:
@@ -332,34 +101,40 @@ class AppRuntime:
     - `log_buffer` is the replay source for new subscribers.
     """
 
-    def __init__(self, workspace_id: str, workspace_path: str):
+    def __init__(self, workspace_id: str, workspace_path: str, instance: int = 1):
         self.workspace_id = workspace_id
         self.workspace_path = workspace_path
-        # Old-mode: `port` is the backend.py port. New-mode: `port` is
-        # the workspace's optional FastAPI backend (only set if
-        # BACKEND_PORT!=NONE) and `frontend_port` is the Vite dev
-        # server port. Both Nones until start() decides what's there.
+        # Instance 1 is the primary (uses the .env-pinned ports); >1 are extra dashboard cards of the same app, fully independent processes on fresh ports that must never rewrite the shared .env.
+        self.instance = max(1, instance)
+        # Old-mode: `port` is the backend.py port. New-mode: `port` is the workspace's optional FastAPI backend (only set if BACKEND_PORT!=NONE) and `frontend_port` is the Vite dev server port. Both Nones until start() decides what's there.
         self.port: Optional[int] = None
         self.frontend_port: Optional[int] = None
-        # New-mode only: flips True once something is actually listening
-        # on frontend_port (we kick off a background poll task in
-        # _start_new_mode). frontend_url returns null until this flips,
-        # so the preview pane doesn't try to navigate to an unbound port
-        # and show a "Site can't be reached" error mid-npm-install.
-        self._frontend_ready: bool = False
+        # Serve-mode (ENG-209): a fresh built bundle + no agent editing means NO process at all; the workspace serve route delivers frontend/dist and this flag makes ready/frontend_url say so.
+        self.serve_static: bool = False
+        # New-mode only: flips True once something is actually listening on frontend_port (we kick off a background poll task in p_start_new_mode). frontend_url returns null until this flips, so the preview pane doesn't try to navigate to an unbound port and show a "Site can't be reached" error mid-npm-install.
+        self.p_frontend_ready: bool = False
+        # True only while a live bind-poll task owns the global vite boot lock; start() releases it otherwise.
+        self.p_boot_lock_handed_off: bool = False
+        # True while the process tree is SIGSTOP'd in the idle pool. A frozen vite still holds its port but can't answer it, so frontend_url must stay null while suspended (else the webview loads a dead port = the ERR_FAILED on fast app-switching).
+        self.p_suspended: bool = False
         self.process: Optional[asyncio.subprocess.Process] = None
-        self.log_buffer: deque[LogLine] = deque(maxlen=_LOG_BUFFER_LINES)
-        self._subscribers: set[LogSubscriber] = set()
-        # Recent build/runtime errors scraped from stderr — drained by
-        # the agent's post-tool hook after Write/Edit so the agent sees
-        # vite/babel/uvicorn errors in its next turn and can self-fix
-        # instead of leaving the user with a red iframe overlay.
-        self.recent_errors: deque[str] = deque(maxlen=_RECENT_ERRORS_MAX)
-        self._stdout_task: Optional[asyncio.Task] = None
-        self._stderr_task: Optional[asyncio.Task] = None
-        self._wait_task: Optional[asyncio.Task] = None
-        self._frontend_ready_task: Optional[asyncio.Task] = None
-        self._lock = asyncio.Lock()
+        self.log_buffer: deque[LogLine] = deque(maxlen=LOG_BUFFER_LINES)
+        # On-disk tee of the ring buffer so the App Builder agent can inspect terminal output itself (Read/grep); reset on every start(). Secondary instances get a suffixed file so they don't clobber the primary's.
+        log_name = "terminal.log" if self.instance <= 1 else f"terminal-{self.instance}.log"
+        self.p_terminal_log_path = os.path.join(workspace_path, ".openswarm", log_name)
+        self.p_terminal_log_bytes = 0
+        self.p_subscribers: set[LogSubscriber] = set()
+        # Recent build/runtime errors scraped from stderr; drained by the agent's post-tool hook after Write/Edit so the agent sees vite/babel/uvicorn errors in its next turn and can self-fix instead of leaving the user with a red iframe overlay.
+        self.recent_errors: deque[str] = deque(maxlen=RECENT_ERRORS_MAX)
+        # Webview console.error lines, drained alongside recent_errors: a clean build still leaves runtime TypeErrors that only the browser sees.
+        self.p_frontend_errors: deque[str] = deque(maxlen=RECENT_ERRORS_MAX)
+        self.render_state: Optional[str] = None
+        self.render_error_text: str = ""
+        self.p_stdout_task: Optional[asyncio.Task] = None
+        self.p_stderr_task: Optional[asyncio.Task] = None
+        self.p_wait_task: Optional[asyncio.Task] = None
+        self.p_frontend_ready_task: Optional[asyncio.Task] = None
+        self.p_lock = asyncio.Lock()
 
     def drain_errors(self) -> list[str]:
         """Pop and return all accumulated error lines. Used by the
@@ -368,6 +143,24 @@ class AppRuntime:
         out = list(self.recent_errors)
         self.recent_errors.clear()
         return out
+
+    def drain_frontend_errors(self) -> list[str]:
+        """Pop the app's console.error lines, for the same post-write note as drain_errors()."""
+        out = list(self.p_frontend_errors)
+        self.p_frontend_errors.clear()
+        return out
+
+    def set_render_ok(self) -> None:
+        self.render_state = "ok"
+        self.render_error_text = ""
+
+    def set_render_error(self, text: str) -> None:
+        self.render_state = "error"
+        self.render_error_text = (text or "").strip()
+
+    def reset_render_state(self) -> None:
+        self.render_state = None
+        self.render_error_text = ""
 
     @property
     def running(self) -> bool:
@@ -379,16 +172,30 @@ class AppRuntime:
 
     @property
     def is_new_mode(self) -> bool:
-        return _is_new_mode(self.workspace_path)
+        return is_new_mode(self.workspace_path)
+
+    @property
+    def ready(self) -> bool:
+        """True only when the runtime is actually SERVING (process alive, not frozen, and its
+        primary port answered the bind poll), so callers can tell 'spawned' from 'serving'.
+        Old-mode workspaces have no bind poll; a live process is their best readiness signal."""
+        if self.serve_static:
+            return True
+        if not self.running or self.p_suspended:
+            return False
+        if self.is_new_mode:
+            return self.p_frontend_ready
+        return self.port is not None
 
     @property
     def frontend_url(self) -> Optional[str]:
-        # Gated on `_frontend_ready` (set by the background bind-poll
-        # task in _start_new_mode) so the preview pane only switches
-        # over once Vite is actually accepting connections. Without
-        # this, the editor flashes a "Site can't be reached" error
-        # while `npm install` is running.
-        if self.frontend_port and self._frontend_ready:
+        # Gated on `_frontend_ready` (set by the background bind-poll task in p_start_new_mode) so the preview pane only switches over once Vite is actually accepting connections. Without this, the editor flashes a "Site can't be reached" error while `npm install` is running. Also gated on `running`: a vite that crashed or got orphaned still has _frontend_ready=True, and handing the webview that dead port is the ERR_FAILED you see on reopen. No live process, no URL. And gated on `not _suspended`: a SIGSTOP'd idle runtime is "running" (returncode is None) but frozen, so its port won't answer.
+        if self.serve_static:
+            # The existing workspace serve route: index injection + token rewrite apply, and the dist's relative assets resolve under the same path.
+            from backend.auth import init_auth_token
+            p_port = os.environ.get("OPENSWARM_PORT", "8324")
+            return f"http://127.0.0.1:{p_port}/api/outputs/workspace/{self.workspace_id}/serve/frontend/dist/index.html?token={init_auth_token()}"
+        if self.frontend_port and self.p_frontend_ready and self.running and not self.p_suspended:
             return f"http://127.0.0.1:{self.frontend_port}/"
         return None
 
@@ -402,7 +209,7 @@ class AppRuntime:
           without waiting for the subprocess to print anything.
 
         - **Old-mode** (no `run.sh`): spawn `python -u backend.py` if
-          present, with `PORT` env var. This is the legacy path —
+          present, with `PORT` env var. This is the legacy path , 
           unchanged so flat-index.html apps keep working.
 
         Returns True if a process is running after this call. False is
@@ -411,165 +218,190 @@ class AppRuntime:
         exists so the Terminal pane can host `[FRONTEND]` lines.
 
         New-mode spawns are serialized through the module-level
-        `_vite_boot_lock` (see comment at the lock declaration) so a
+        `the vite boot lock` (see comment at the lock declaration) so a
         burst of "create 3 apps in 5 seconds" doesn't trigger 3 parallel
         MUI pre-bundle runs each pegging a core.
         """
-        async with self._lock:
+        async with self.p_lock:
             if self.running:
                 return True
 
+            self.p_reset_terminal_log()
             if self.is_new_mode:
-                # Acquire the module-level boot lock BEFORE the spawn so
-                # only one new-mode workspace is mid-bundle at a time.
-                # The lock is released by the bind-poll task the moment
-                # vite emits "frontend ready" (or its 180s timeout
-                # fires), which is the moment the next workspace can
-                # start its own vite without competing for the same
-                # CPU. See `_await_frontend_bind` for the release.
-                await _vite_boot_lock.acquire()
+                # Acquire the module-level boot lock BEFORE the spawn so only one new-mode workspace is mid-bundle at a time. The lock is released by the bind-poll task the moment vite emits "frontend ready" (or its 180s timeout fires), which is the moment the next workspace can start its own vite without competing for the same CPU. See `p_await_frontend_bind` for the release.
+                p_boot_lock = get_vite_boot_lock()
+                await p_boot_lock.acquire()
+                # Releasing is the DEFAULT; only an actual spawn hands the lock to its bind-poll task.
+                # The old shape released on `not ok`, so the serve-static branch (which returns True
+                # without spawning) held the global lock forever and every later app blocked on the
+                # acquire above with no error anywhere. Owning it here means a new early-return in
+                # p_start_new_mode cannot leak the lock, however it exits.
+                self.p_boot_lock_handed_off = False
                 try:
-                    ok = await self._start_new_mode()
-                    if not ok:
-                        # Spawn failed before the bind-poll task was
-                        # created — release synchronously so we don't
-                        # wedge the next workspace.
-                        _vite_boot_lock.release()
-                    return ok
-                except Exception:
-                    _vite_boot_lock.release()
-                    raise
-            return await self._start_old_mode()
+                    return await self.p_start_new_mode()
+                finally:
+                    if not self.p_boot_lock_handed_off:
+                        p_boot_lock.release()
+            return await self.p_start_old_mode()
 
-    async def _start_new_mode(self) -> bool:
+    async def p_start_new_mode(self) -> bool:
+        # Serve-mode (ENG-209): a fresh built bundle + nobody editing = no process at all. Primary
+        # instance only (secondaries are explicitly "another independent window", keep them live).
+        if self.instance == 1:
+            from backend.apps.outputs.static_serve import static_fresh, workspace_being_edited
+            if static_fresh(self.workspace_path) and not workspace_being_edited(self.workspace_path):
+                self.serve_static = True
+                self.p_broadcast(LogLine("runtime", "[runtime] serving the built bundle (no dev server); editing an app boots vite automatically"))
+                return True
+        # Legacy workspaces (scaffolded pre-multi-instance) ignore the forced ports; self-heal their run.sh so a second instance stops colliding on the primary's ports.
+        ensure_force_port_shim(self.workspace_path)
         env_path = os.path.join(self.workspace_path, ".env")
-        fp_raw = _read_env_value(env_path, "FRONTEND_PORT")
-        bp_raw = _read_env_value(env_path, "BACKEND_PORT")
-        # FRONTEND_PORT is allocated by seed_workspace; should always be
-        # a number. If missing, fall back to a fresh allocation (rare
-        # edge case: workspace seeded by an older OpenSwarm).
-        try:
-            self.frontend_port = int(fp_raw) if fp_raw else _find_free_port()
-        except ValueError:
-            self.frontend_port = _find_free_port()
-        # Port-collision safety net: if a ghost subprocess from a prior
-        # OpenSwarm run is still bound to the persisted port (force-quit,
-        # crash, OS killed the parent before stop_all could reap), Vite
-        # would EADDRINUSE silently. Re-probe and reallocate, then rewrite
-        # .env so the bash run.sh subprocess reads the new port.
-        if self.frontend_port and not _is_port_free(self.frontend_port):
-            new_port = _find_free_port()
-            self._broadcast(LogLine(
-                "runtime",
-                f"[runtime] persisted FRONTEND_PORT {self.frontend_port} is in use; reallocating to {new_port}",
-            ))
-            self.frontend_port = new_port
-            _write_env_value(env_path, "FRONTEND_PORT", str(new_port))
-        # BACKEND_PORT may be the literal string "NONE" (frontend-only
-        # app — the common case) or a number once `backend_init.sh` has
-        # run. Only populate self.port when there's a real backend.
-        if bp_raw and bp_raw != "NONE":
-            try:
-                self.port = int(bp_raw)
-            except ValueError:
-                self.port = None
-            # Same collision check for the backend port; a leaked uvicorn
-            # from a prior session would otherwise block the new spawn.
-            if self.port and not _is_port_free(self.port):
-                new_port = _find_free_port()
-                self._broadcast(LogLine(
-                    "runtime",
-                    f"[runtime] persisted BACKEND_PORT {self.port} is in use; reallocating to {new_port}",
-                ))
-                self.port = new_port
-                _write_env_value(env_path, "BACKEND_PORT", str(new_port))
+        fp_raw = read_env_value(env_path, "FRONTEND_PORT")
+        bp_raw = read_env_value(env_path, "BACKEND_PORT")
+        if self.instance > 1:
+            # Secondary instance: fresh ports always (the primary owns the .env-pinned ones), and NEVER rewrite the shared .env. .env is read only to learn whether the app has a backend at all.
+            self.frontend_port = find_free_port()
+            self.port = find_free_port() if (bp_raw and bp_raw != "NONE") else None
         else:
-            self.port = None
+            # FRONTEND_PORT is allocated by seed_workspace; should always be a number. If missing, fall back to a fresh allocation (rare edge case: workspace seeded by an older OpenSwarm).
+            try:
+                self.frontend_port = int(fp_raw) if fp_raw else find_free_port()
+            except ValueError:
+                self.frontend_port = find_free_port()
+            # Port-collision safety net: if a ghost subprocess from a prior OpenSwarm run is still bound to the persisted port (force-quit, crash, OS killed the parent before stop_all could reap), Vite would EADDRINUSE silently. Re-probe and reallocate, then rewrite .env so the bash run.sh subprocess reads the new port.
+            if self.frontend_port and not is_port_free(self.frontend_port):
+                new_port = find_free_port()
+                self.p_broadcast(LogLine(
+                    "runtime",
+                    f"[runtime] persisted FRONTEND_PORT {self.frontend_port} is in use; reallocating to {new_port}",
+                ))
+                self.frontend_port = new_port
+                write_env_value(env_path, "FRONTEND_PORT", str(new_port))
+            # BACKEND_PORT may be the literal string "NONE" (frontend-only app; the common case) or a number once `backend_init.sh` has run. Only populate self.port when there's a real backend.
+            if bp_raw and bp_raw != "NONE":
+                try:
+                    self.port = int(bp_raw)
+                except ValueError:
+                    self.port = None
+                # Same collision check for the backend port; a leaked uvicorn from a prior session would otherwise block the new spawn.
+                if self.port and not is_port_free(self.port):
+                    new_port = find_free_port()
+                    self.p_broadcast(LogLine(
+                        "runtime",
+                        f"[runtime] persisted BACKEND_PORT {self.port} is in use; reallocating to {new_port}",
+                    ))
+                    self.port = new_port
+                    write_env_value(env_path, "BACKEND_PORT", str(new_port))
+            else:
+                self.port = None
 
-        env = self._spawn_env_base()
-        # bash run.sh reads .env itself; we don't need to set
-        # FRONTEND_PORT / BACKEND_PORT here. We DO export the install
-        # paths so the template's `backend/run.sh` can find our
-        # debugger to satisfy its `from swarm_debug import debug`.
-        # (Also written into .env at seed time, but env-var path is
-        # the more reliable read site for subshells.)
-        # NOTE: keep these in sync with seed_webapp_template_workspace.
+        env = self.p_spawn_env_base()
+        if self.instance > 1:
+            # run.sh applies these AFTER sourcing .env, so the secondary boots on its own ports. Older workspaces (pre-override run.sh) ignore them; their secondary instance EADDRINUSEs visibly in the Terminal instead of silently sharing the primary.
+            env["OPENSWARM_FORCE_FRONTEND_PORT"] = str(self.frontend_port)
+            if self.port:
+                env["OPENSWARM_FORCE_BACKEND_PORT"] = str(self.port)
+        # bash run.sh reads .env itself; we don't need to set FRONTEND_PORT / BACKEND_PORT here. We DO export the install paths as env vars (the more reliable read site for subshells). OPENSWARM_DEBUGGER_PATH is legacy-only: workspaces seeded before the PyPI swap have a run.sh that editable-installs the bundled debugger from it; new templates resolve `swarm-debug` from PyPI via pyproject.
         from backend.apps.outputs.view_builder_templates import (
-            _DEBUGGER_PATH,
-            _TEMPLATE_BACKEND_PATH,
+            DEBUGGER_PATH,
+            TEMPLATE_BACKEND_PATH,
         )
-        env["OPENSWARM_DEBUGGER_PATH"] = _DEBUGGER_PATH
-        env["OPENSWARM_TEMPLATE_BACKEND_PATH"] = _TEMPLATE_BACKEND_PATH
+        env["OPENSWARM_DEBUGGER_PATH"] = DEBUGGER_PATH
+        env["OPENSWARM_TEMPLATE_BACKEND_PATH"] = TEMPLATE_BACKEND_PATH
 
+        cmd, spawn_cwd, launch_desc = self.p_resolve_launch(env)
         try:
             self.process = await asyncio.create_subprocess_exec(
-                "bash", "run.sh",
+                *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=self.workspace_path,
+                cwd=spawn_cwd,
                 env=env,
-                **_background_priority_kwargs(),
+                **background_priority_kwargs(),
             )
         except Exception as e:
             logger.exception("failed to start new-mode runtime for %s", self.workspace_id)
-            self._broadcast(LogLine("runtime", f"[runtime] failed to start: {e}"))
+            self.p_broadcast(LogLine("runtime", f"[runtime] failed to start: {e}"))
             self.frontend_port = None
             self.port = None
             self.process = None
             return False
         backend_note = f" + backend on {self.port}" if self.port else ""
-        self._broadcast(LogLine("runtime", f"[runtime] bash run.sh started — frontend on {self.frontend_port}{backend_note} (pid {self.process.pid})"))
-        self._stdout_task = asyncio.create_task(self._pipe_stream(self.process.stdout, "stdout"))
-        self._stderr_task = asyncio.create_task(self._pipe_stream(self.process.stderr, "stderr"))
-        self._wait_task = asyncio.create_task(self._await_exit())
-        # Kick off the port-bind poller so frontend_url flips on once
-        # Vite is actually accepting connections.
-        self._frontend_ready = False
-        self._frontend_ready_task = asyncio.create_task(self._await_frontend_bind())
+        self.p_broadcast(LogLine("runtime", f"[runtime] {launch_desc} started; frontend on {self.frontend_port}{backend_note} (pid {self.process.pid})"))
+        self.p_stdout_task = asyncio.create_task(self.p_pipe_stream(self.process.stdout, "stdout"))
+        self.p_stderr_task = asyncio.create_task(self.p_pipe_stream(self.process.stderr, "stderr"))
+        self.p_wait_task = asyncio.create_task(self.p_await_exit())
+        # Kick off the port-bind poller so frontend_url flips on once Vite is actually accepting connections.
+        self.p_frontend_ready = False
+        self.p_frontend_ready_task = asyncio.create_task(self.p_await_frontend_bind())
+        # The poll task now owns the boot lock and is the one that releases it; start() must not.
+        self.p_boot_lock_handed_off = True
         return True
 
-    async def _await_frontend_bind(self) -> None:
-        """Poll `frontend_port` every _FRONTEND_BIND_POLL_INTERVAL until
+    def p_resolve_launch(self, env: dict) -> tuple[list[str], str, str]:
+        """Pick the new-mode launch command.
+
+        Default is `bash run.sh` at the workspace root, which handles both
+        frontend-only and backend-enabled apps. On Windows we take a fast path
+        for frontend-only apps (the common case): run vite directly through the
+        bundled node, with no system `bash` at all. The packaged Windows build
+        ships node but not bash, so a user without Git for Windows hit
+        [WinError 2] on `bash run.sh` and the preview never started. We only
+        take this path when vite is actually present (node_modules linked);
+        otherwise fall back to bash so behavior is unchanged everywhere else.
+        vite.config.mts reads FRONTEND_PORT / BACKEND_PORT from the environment."""
+        if os.name == "nt" and self.port is None:
+            node = env.get("OPENSWARM_NODE_PATH") or shutil.which("node")
+            vite_bin = os.path.join(
+                self.workspace_path, "frontend", "node_modules", "vite", "bin", "vite.js"
+            )
+            if node and os.path.exists(node) and os.path.exists(vite_bin):
+                env["FRONTEND_PORT"] = str(self.frontend_port)
+                env["BACKEND_PORT"] = "NONE"
+                return (
+                    [node, "node_modules/vite/bin/vite.js"],
+                    os.path.join(self.workspace_path, "frontend"),
+                    "vite (bundled node, no bash)",
+                )
+        return [p_resolve_bash(), "run.sh"], self.workspace_path, "bash run.sh"
+
+    async def p_await_frontend_bind(self) -> None:
+        """Poll `frontend_port` every FRONTEND_BIND_POLL_INTERVAL until
         something binds (Vite dev server) or we hit the timeout. Emits a
         `[runtime]` log line on success/failure so the Terminal pane
         shows the transition; flips `_frontend_ready` which the
         `frontend_url` property reads.
 
-        Also responsible for releasing the module-level `_vite_boot_lock`
-        — every exit path (success, process death, hard timeout) MUST
+        Also responsible for releasing the module-level `the vite boot lock`
+       ; every exit path (success, process death, hard timeout) MUST
         release exactly once so the next queued workspace can start its
         own vite spawn. A try/finally on the lock guarantees that even
         an exception in the poll body doesn't strand the lock holding."""
-        # Track whether we've already released so the cleanup at the
-        # end doesn't double-release if a success path beat it.
+        # Track whether we've already released so the cleanup at the end doesn't double-release if a success path beat it.
         lock_released = False
 
-        def _release_boot_lock() -> None:
+        def p_release_boot_lock() -> None:
             nonlocal lock_released
             if lock_released:
                 return
             lock_released = True
             try:
-                _vite_boot_lock.release()
+                get_vite_boot_lock().release()
             except RuntimeError:
-                # Lock already released (e.g. start() failure path
-                # released synchronously before spawning the poll task).
+                # Lock already released (e.g. start() failure path released synchronously before spawning the poll task).
                 pass
 
         try:
             if not self.frontend_port:
                 return
             port = self.frontend_port
-            deadline = asyncio.get_event_loop().time() + _FRONTEND_BIND_TIMEOUT_SECONDS
+            deadline = asyncio.get_event_loop().time() + FRONTEND_BIND_TIMEOUT_SECONDS
             while asyncio.get_event_loop().time() < deadline:
-                # Stop polling if the process died — pointless to keep
-                # checking a port nothing will bind.
+                # Stop polling if the process died; pointless to keep checking a port nothing will bind.
                 if self.process is None or self.process.returncode is not None:
                     return
                 try:
-                    # asyncio.open_connection is the non-blocking equivalent
-                    # of socket.create_connection. 0.5s connect timeout to
-                    # avoid hanging if the host's TCP stack is under load.
+                    # asyncio.open_connection is the non-blocking equivalent of socket.create_connection. 0.5s connect timeout to avoid hanging if the host's TCP stack is under load.
                     fut = asyncio.open_connection("127.0.0.1", port)
                     reader, writer = await asyncio.wait_for(fut, timeout=0.5)
                     writer.close()
@@ -577,101 +409,101 @@ class AppRuntime:
                         await writer.wait_closed()
                     except Exception:
                         pass
-                    self._frontend_ready = True
-                    self._broadcast(LogLine(
+                    self.p_frontend_ready = True
+                    self.p_broadcast(LogLine(
                         "runtime",
                         f"[runtime] frontend ready at http://127.0.0.1:{port}/",
                     ))
-                    # Release the vite-boot mutex the INSTANT vite is
-                    # ready — the next queued workspace can start its
-                    # own bundle now even though we'll keep streaming
-                    # logs for this one.
-                    _release_boot_lock()
+                    # Release the vite-boot mutex the INSTANT vite is ready; the next queued workspace can start its own bundle now even though we'll keep streaming logs for this one.
+                    p_release_boot_lock()
                     return
                 except (OSError, asyncio.TimeoutError):
                     pass
-                await asyncio.sleep(_FRONTEND_BIND_POLL_INTERVAL)
-            # Timed out — keep the runtime up (Terminal might show useful
-            # errors) but surface why the preview never appeared.
-            self._broadcast(LogLine(
+                await asyncio.sleep(FRONTEND_BIND_POLL_INTERVAL)
+            # Timed out; keep the runtime up (Terminal might show useful errors) but surface why the preview never appeared.
+            self.p_broadcast(LogLine(
                 "runtime",
                 f"[runtime] frontend did NOT bind on port {port} after "
-                f"{_FRONTEND_BIND_TIMEOUT_SECONDS}s — check the Terminal "
+                f"{FRONTEND_BIND_TIMEOUT_SECONDS}s; check the Terminal "
                 f"for npm/vite errors.",
             ))
         finally:
-            # Catches process-death return, timeout fall-through, and
-            # any exception in the poll body. _release_boot_lock is
-            # idempotent so this is safe even after the success path
-            # already released.
-            _release_boot_lock()
+            # Catches process-death return, timeout fall-through, and any exception in the poll body. _release_boot_lock is idempotent so this is safe even after the success path already released.
+            p_release_boot_lock()
 
-    async def _start_old_mode(self) -> bool:
+    async def p_start_old_mode(self) -> bool:
         if not self.has_backend_file:
             self.port = None
             return False
-        self.port = _find_free_port()
-        env = self._spawn_env_base()
+        self.port = find_free_port()
+        env = self.p_spawn_env_base()
         env["PORT"] = str(self.port)
-        env["BACKEND_PORT"] = str(self.port)  # alias — both common names work
+        env["BACKEND_PORT"] = str(self.port)  # alias; both common names work
         try:
-            # -u forces unbuffered stdout/stderr so the Terminal pane
-            # sees lines in real time, not whenever Python decides to
-            # flush its block buffer.
+            # -u forces unbuffered stdout/stderr so the Terminal pane sees lines in real time, not whenever Python decides to flush its block buffer.
             self.process = await asyncio.create_subprocess_exec(
                 sys.executable, "-u", "backend.py",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=self.workspace_path,
                 env=env,
-                **_background_priority_kwargs(),
+                **background_priority_kwargs(),
             )
         except Exception as e:
             logger.exception("failed to start backend for %s", self.workspace_id)
-            self._broadcast(LogLine("runtime", f"[runtime] failed to start: {e}"))
+            self.p_broadcast(LogLine("runtime", f"[runtime] failed to start: {e}"))
             self.port = None
             self.process = None
             return False
-        self._broadcast(LogLine("runtime", f"[runtime] backend started on port {self.port} (pid {self.process.pid})"))
-        self._stdout_task = asyncio.create_task(self._pipe_stream(self.process.stdout, "stdout"))
-        self._stderr_task = asyncio.create_task(self._pipe_stream(self.process.stderr, "stderr"))
-        self._wait_task = asyncio.create_task(self._await_exit())
+        self.p_broadcast(LogLine("runtime", f"[runtime] backend started on port {self.port} (pid {self.process.pid})"))
+        self.p_stdout_task = asyncio.create_task(self.p_pipe_stream(self.process.stdout, "stdout"))
+        self.p_stderr_task = asyncio.create_task(self.p_pipe_stream(self.process.stderr, "stderr"))
+        self.p_wait_task = asyncio.create_task(self.p_await_exit())
         return True
 
-    def _spawn_env_base(self) -> dict[str, str]:
+    def p_spawn_env_base(self) -> dict[str, str]:
         """Inherited env minus the install token. Backend.py can hit our
         REST API back via its own creds if it really needs to, but it
         shouldn't inherit the host process's token by default."""
-        return {k: v for k, v in os.environ.items() if k != "OPENSWARM_AUTH_TOKEN"}
+        env = {k: v for k, v in os.environ.items() if k != "OPENSWARM_AUTH_TOKEN"}
+        # Where the token lives, not the token itself: an app that legitimately calls our REST API reads it from disk and so picks up rotations, without the value sitting in its env for any child to inherit. Dev and packaged builds keep their data roots in different places, so an app hardcoding one of them is silently wrong in the other.
+        env["OPENSWARM_HOST_TOKEN_FILE"] = AUTH_TOKEN_FILE
+        env["OPENSWARM_OUTPUT_ID"] = self.workspace_id
+        # Minted identity for the apps-SDK grant gate: the gate resolves the app FROM this token, so a process can't claim another app's id (the bare OUTPUT_ID above is informational only).
+        try:
+            from backend.apps.apps_sdk.app_identity import mint_app_token
+            env["OPENSWARM_APP_TOKEN"] = mint_app_token(self.workspace_id)
+        except Exception:
+            pass
+        # Hand the workspace's backend/run.sh the exact interpreter we're running on. In the packaged build that's the bundled standalone Python, so a fresh machine with no system `python3` still works; in dev it's whatever launched uvicorn. OPENSWARM_NODE_PATH already rides in via os.environ (set by the Electron shell) for run.sh's Node resolution.
+        env["OPENSWARM_PYTHON"] = sys.executable
+        # Force npm to skip dependency lifecycle scripts for every install run.sh triggers. An imported app's package.json is untrusted (it brings its own run.sh, so we can't gate the flag there); a malicious dep's postinstall would otherwise run arbitrary code on the host the moment its preview boots. Vite/esbuild get their platform binary via optionalDependencies, not a script, so this doesn't break the build.
+        env["npm_config_ignore_scripts"] = "true"
+        return env
 
     async def stop(self) -> None:
-        async with self._lock:
+        async with self.p_lock:
             if not self.process or self.process.returncode is not None:
-                # Still cancel the bind poller in case stop() races a
-                # never-launched runtime — defensive no-op otherwise.
-                if self._frontend_ready_task and not self._frontend_ready_task.done():
-                    self._frontend_ready_task.cancel()
+                # Still cancel the bind poller in case stop() races a never-launched runtime; defensive no-op otherwise.
+                if self.p_frontend_ready_task and not self.p_frontend_ready_task.done():
+                    self.p_frontend_ready_task.cancel()
                 return
             try:
-                # Walk the descendant tree first so vite/uvicorn grandchildren
-                # die before bash exits and orphans them to PID 1. The webapp
-                # template's run.sh only traps EXIT, not TERM, so a flat
-                # SIGTERM to bash kills bash silently and leaves vite alive.
-                _kill_descendant_tree(self.process.pid, "TERM")
+                # Walk the descendant tree first so vite/uvicorn grandchildren die before bash exits and orphans them to PID 1. The webapp template's run.sh only traps EXIT, not TERM, so a flat SIGTERM to bash kills bash silently and leaves vite alive.
+                kill_descendant_tree(self.process.pid, "TERM")
                 self.process.terminate()
                 try:
-                    await asyncio.wait_for(self.process.wait(), timeout=_TERMINATE_GRACE_SECONDS)
+                    await asyncio.wait_for(self.process.wait(), timeout=TERMINATE_GRACE_SECONDS)
                 except asyncio.TimeoutError:
-                    _kill_descendant_tree(self.process.pid, "KILL")
+                    kill_descendant_tree(self.process.pid, "KILL")
                     self.process.kill()
                     await self.process.wait()
             except ProcessLookupError:
                 pass
-            # Cancel the bind poller so it stops scanning a port that's
-            # gone away, and reset the readiness flag.
-            if self._frontend_ready_task and not self._frontend_ready_task.done():
-                self._frontend_ready_task.cancel()
-            self._frontend_ready = False
+            # Cancel the bind poller so it stops scanning a port that's gone away, and reset the readiness flag.
+            if self.p_frontend_ready_task and not self.p_frontend_ready_task.done():
+                self.p_frontend_ready_task.cancel()
+            self.p_frontend_ready = False
 
     async def restart(self) -> bool:
         await self.stop()
@@ -681,36 +513,79 @@ class AppRuntime:
         """Register a log subscriber. Immediately replays the ring buffer
         so a Terminal pane that opens mid-session shows context. Returns
         an unsubscribe function."""
-        self._subscribers.add(cb)
+        self.p_subscribers.add(cb)
         for line in list(self.log_buffer):
             try:
                 cb(line)
             except Exception:
                 pass
 
-        def _unsub() -> None:
-            self._subscribers.discard(cb)
+        def p_unsub() -> None:
+            self.p_subscribers.discard(cb)
 
-        return _unsub
+        return p_unsub
 
-    def _broadcast(self, line: LogLine) -> None:
+    def p_broadcast(self, line: LogLine) -> None:
         self.log_buffer.append(line)
-        # Snapshot subscribers — they can self-remove during dispatch.
-        for cb in list(self._subscribers):
+        self.p_append_terminal_log(line)
+        # Snapshot subscribers; they can self-remove during dispatch.
+        for cb in list(self.p_subscribers):
             try:
                 cb(line)
             except Exception:
                 pass
 
-    def _maybe_capture_error(self, text: str) -> None:
-        """If a stderr/stdout line matches a known build-error pattern,
-        record it for the next agent-tool drain. Tests every line —
-        cheap (single regex search) and only the matching ones land in
-        the buffer."""
-        if _ERROR_PATTERNS.search(text):
+    def announce(self, text: str) -> None:
+        """Emit a [runtime]-stream status line; the public door for the manager (p_broadcast is class-private)."""
+        self.p_broadcast(LogLine("runtime", text))
+
+    def record_frontend_log(self, level: str, text: str) -> None:
+        """Fold a webview console line into the terminal stream (ring buffer, WS subscribers, terminal.log). Called by the console-log beacon endpoint."""
+        stream = {"warn": "frontend-warn", "error": "frontend-error"}.get(level, "frontend")
+        # The app-ready/app-error beacons ride this same console channel but already drive render_state via the report-* endpoints; re-capturing them would duplicate render_error_text into the agent's note.
+        if stream == "frontend-error" and "[openswarm:app-" not in text:
+            self.p_frontend_errors.append(text.rstrip())
+        self.p_broadcast(LogLine(stream, text))
+
+    def p_reset_terminal_log(self) -> None:
+        try:
+            os.makedirs(os.path.dirname(self.p_terminal_log_path), exist_ok=True)
+            with open(self.p_terminal_log_path, "w", encoding="utf-8") as f:
+                f.write("# App terminal output (backend stdout/stderr, runtime events, frontend console). Reset on every app start.\n")
+            self.p_terminal_log_bytes = 0
+        except Exception:
+            logger.exception("terminal.log reset failed for %s", self.workspace_id)
+
+    def p_append_terminal_log(self, line: LogLine) -> None:
+        # Failures must never break the log pipeline; the file is a convenience tee.
+        try:
+            prefix = TERMINAL_LOG_PREFIXES.get(line.stream, f"[{line.stream}]")
+            rendered = f"{prefix} {line.text}\n"
+            if self.p_terminal_log_bytes > TERMINAL_LOG_MAX_BYTES:
+                # Rewrite from the ring buffer so the file self-heals to the last LOG_BUFFER_LINES lines instead of growing unbounded.
+                with open(self.p_terminal_log_path, "w", encoding="utf-8") as f:
+                    for old in list(self.log_buffer):
+                        f.write(f"{TERMINAL_LOG_PREFIXES.get(old.stream, f'[{old.stream}]')} {old.text}\n")
+                self.p_terminal_log_bytes = os.path.getsize(self.p_terminal_log_path)
+                return
+            with open(self.p_terminal_log_path, "a", encoding="utf-8") as f:
+                f.write(rendered)
+            self.p_terminal_log_bytes += len(rendered.encode("utf-8", errors="replace"))
+        except Exception:
+            pass
+
+    def p_maybe_capture_error(self, text: str) -> None:
+        if ERROR_PATTERNS.search(text):
             self.recent_errors.append(text.rstrip())
 
-    async def _pipe_stream(self, stream: Optional[asyncio.StreamReader], name: str) -> None:
+    def p_maybe_capture_render_beacon(self, text: str) -> None:
+        if "[openswarm:app-ready]" in text:
+            self.set_render_ok()
+        elif "[openswarm:app-error]" in text:
+            idx = text.index("[openswarm:app-error]") + len("[openswarm:app-error]")
+            self.set_render_error(text[idx:].strip())
+
+    async def p_pipe_stream(self, stream: Optional[asyncio.StreamReader], name: str) -> None:
         if stream is None:
             return
         try:
@@ -720,17 +595,20 @@ class AppRuntime:
                     break
                 text = raw.decode(errors="replace").rstrip("\r\n")
                 if text:
-                    self._broadcast(LogLine(name, text))
+                    self.p_broadcast(LogLine(name, text))
                     if name == "stderr" or name == "stdout":
-                        self._maybe_capture_error(text)
+                        self.p_maybe_capture_error(text)
+                        self.p_maybe_capture_render_beacon(text)
         except Exception:
             logger.exception("log pipe error (%s) for %s", name, self.workspace_id)
 
-    async def _await_exit(self) -> None:
+    async def p_await_exit(self) -> None:
         if not self.process:
             return
         rc = await self.process.wait()
-        self._broadcast(LogLine("runtime", f"[runtime] backend exited with code {rc}"))
+        # Unclean death (vite crash, OOM, orphaned parent) must drop readiness; otherwise frontend_url keeps advertising a dead port and the preview navigates into ERR_FAILED. stop() already does this for clean stops.
+        self.p_frontend_ready = False
+        self.p_broadcast(LogLine("runtime", f"[runtime] backend exited with code {rc}"))
 
 
 class AppRuntimeManager:
@@ -739,144 +617,236 @@ class AppRuntimeManager:
     Reference-counts attachments so we don't kill a backend when one
     Terminal closes while another is still subscribed. First attach
     spawns; final detach moves the runtime into an LRU idle pool
-    instead of stopping it immediately — so re-clicking a recent App
+    instead of stopping it immediately; so re-clicking a recent App
     is instant. The oldest runtime gets reaped once the pool exceeds
-    _MAX_IDLE_RUNTIMES."""
+    MAX_IDLE_RUNTIMES."""
 
     def __init__(self) -> None:
         # workspace_id → AppRuntime, currently has >=1 subscriber.
         self.runtimes: dict[str, AppRuntime] = {}
-        self._attached: dict[str, int] = {}
-        # workspace_id → AppRuntime with no subscribers but still
-        # alive. OrderedDict gives O(1) move_to_end + popitem(last=False)
-        # for LRU semantics.
-        self._idle_lru: "OrderedDict[str, AppRuntime]" = OrderedDict()
-        self._lock = asyncio.Lock()
+        self.p_attached: dict[str, int] = {}
+        # workspace_id → AppRuntime with no subscribers but still alive. OrderedDict gives O(1) move_to_end + popitem(last=False) for LRU semantics.
+        self.idle_lru: "OrderedDict[str, AppRuntime]" = OrderedDict()
+        # workspace key -> monotonic seconds when it was parked; drives the idle TTL sweep.
+        self.p_idle_since: dict[str, float] = {}
+        self.p_lock = asyncio.Lock()
+        # Public: tests cancel it during teardown.
+        self.restart_watch_task: Optional[asyncio.Task] = None
 
-    async def attach(self, workspace_id: str, workspace_path: str) -> AppRuntime:
+    def p_ensure_restart_watcher(self) -> None:
+        """Lazy-start the sentinel watcher on first attach; __init__ runs at import time, before any event loop exists."""
+        if self.restart_watch_task is None or self.restart_watch_task.done():
+            self.restart_watch_task = asyncio.create_task(self.p_watch_restart_sentinels())
+
+    async def p_watch_restart_sentinels(self) -> None:
+        """The agent-side restart path: a workspace's restart.sh (or a bare `touch
+        .openswarm/restart-requested`) asks the harness to bounce the app runtime,
+        which the agent cannot do itself (no API token, and uvicorn runs without
+        --reload). Consume the sentinel FIRST so restart.sh's wait loop unblocks,
+        then restart every attached instance of that workspace."""
+        while True:
+            await asyncio.sleep(RESTART_SENTINEL_POLL_SECONDS)
+            try:
+                seen_paths: set[str] = set()
+                for rt in list(self.runtimes.values()):
+                    ws_path = rt.workspace_path
+                    if ws_path in seen_paths or rt.p_suspended or not rt.running:
+                        continue
+                    sentinel = os.path.join(ws_path, ".openswarm", RESTART_SENTINEL_NAME)
+                    if not os.path.exists(sentinel):
+                        continue
+                    seen_paths.add(ws_path)
+                    try:
+                        os.remove(sentinel)
+                    except OSError:
+                        continue
+                    for peer in list(self.runtimes.values()):
+                        if peer.workspace_path == ws_path and peer.running and not peer.p_suspended:
+                            peer.announce("[runtime] restart requested from the workspace (restart.sh); restarting...")
+                            asyncio.create_task(peer.restart())
+            except Exception:
+                logger.exception("restart-sentinel watcher tick failed")
+
+    async def attach(self, workspace_id: str, workspace_path: str, instance: int = 1) -> AppRuntime:
+        self.p_ensure_restart_watcher()
+        key = runtime_key(workspace_id, instance)
         revived = False
-        # Defined here so every code path below leaves it bound — the
-        # revive-idle branch used to skip the assignment, leaving the
-        # post-lock `if dead is not None:` check throwing UnboundLocalError.
+        # Defined here so every code path below leaves it bound; the revive-idle branch used to skip the assignment, leaving the post-lock `if dead is not None:` check throwing UnboundLocalError.
         dead: Optional[AppRuntime] = None
-        async with self._lock:
-            rt = self.runtimes.get(workspace_id)
+        async with self.p_lock:
+            rt = self.runtimes.get(key)
             if rt is None:
-                # Maybe the runtime is sitting idle in the LRU — revive
-                # it without paying the spawn cost again.
-                idle_rt = self._idle_lru.pop(workspace_id, None)
+                # Maybe the runtime is sitting idle in the LRU; revive it without paying the spawn cost again.
+                idle_rt = self.idle_lru.pop(key, None)
+                self.p_idle_since.pop(key, None)
                 if idle_rt is not None and idle_rt.running:
                     rt = idle_rt
                     rt.workspace_path = workspace_path
-                    self.runtimes[workspace_id] = rt
+                    self.runtimes[key] = rt
                     revived = True
-                    # SIGCONT the process tree if A2 had it paused while
-                    # idle. Pair with the SIGSTOP in detach() below.
-                    _resume_process_tree(rt.process)
+                    # SIGCONT the process tree if A2 had it paused while idle. Pair with the SIGSTOP in detach() below.
+                    resume_process_tree(rt.process)
+                    rt.p_suspended = False
                 else:
                     if idle_rt is not None:
-                        # Stale idle entry — process died while idling.
-                        # Drop and spawn a fresh one below; old one
-                        # gets stopped outside the lock.
+                        # Stale idle entry; process died while idling. Drop and spawn a fresh one below; old one gets stopped outside the lock.
                         dead = idle_rt
-                    rt = AppRuntime(workspace_id, workspace_path)
-                    self.runtimes[workspace_id] = rt
+                    rt = AppRuntime(workspace_id, workspace_path, instance)
+                    self.runtimes[key] = rt
             else:
-                # Workspace paths shouldn't change for a given id, but if
-                # somehow they did (e.g. the user moved the workspace
-                # folder), trust the latest caller — they have the
-                # current truth.
+                # Workspace paths shouldn't change for a given id, but if somehow they did (e.g. the user moved the workspace folder), trust the latest caller; they have the current truth.
                 rt.workspace_path = workspace_path
-            self._attached[workspace_id] = self._attached.get(workspace_id, 0) + 1
-        if not revived and not rt.running:
+            self.p_attached[key] = self.p_attached.get(key, 0) + 1
+        if not revived and not rt.running and not rt.serve_static:
             await rt.start()
+        # A serve-static runtime re-checks its world on every attach: an agent may have bound to the
+        # workspace since, or the dist may have gone stale; either flips it back to a real vite boot.
+        if rt.serve_static:
+            from backend.apps.outputs.static_serve import static_fresh, workspace_being_edited
+            if workspace_being_edited(rt.workspace_path) or not static_fresh(rt.workspace_path):
+                rt.serve_static = False
+                await rt.start()
         # Stop any dead idle runtime outside the lock to avoid blocking.
         if dead is not None:
             try:
                 await dead.stop()
             except Exception:
-                logger.exception("failed to reap dead idle runtime %s", workspace_id)
+                logger.exception("failed to reap dead idle runtime %s", key)
         return rt
 
-    async def detach(self, workspace_id: str) -> None:
+    async def ensure_editing(self, workspace_path: str) -> None:
+        """An agent just bound to this workspace: any serve-static runtime for it must become a real
+        vite dev server, or the agent edits files the user never sees."""
+        norm = os.path.realpath(workspace_path)
+        for rt in list(self.runtimes.values()) + list(self.idle_lru.values()):
+            if os.path.realpath(rt.workspace_path) == norm and rt.serve_static:
+                rt.serve_static = False
+                await rt.start()
+
+    async def detach(self, workspace_id: str, instance: int = 1) -> None:
+        key = runtime_key(workspace_id, instance)
         to_idle: Optional[AppRuntime] = None
         to_reap: list[AppRuntime] = []
-        async with self._lock:
-            count = self._attached.get(workspace_id, 0) - 1
+        async with self.p_lock:
+            count = self.p_attached.get(key, 0) - 1
             if count > 0:
-                self._attached[workspace_id] = count
+                self.p_attached[key] = count
                 return
-            self._attached.pop(workspace_id, None)
-            rt = self.runtimes.pop(workspace_id, None)
+            self.p_attached.pop(key, None)
+            rt = self.runtimes.pop(key, None)
             if rt is None:
                 return
-            # If the process is already dead, no point keeping it
-            # around — just clean up. Otherwise move to the LRU AND
-            # SIGSTOP the process tree so it consumes 0% CPU while
-            # idle. The matching SIGCONT lives in attach() above.
+            # Park-time dist build (ENG-209): a vite runtime going idle is the moment to bake the static bundle, so the NEXT open serves it processlessly. Fire-and-forget; failure just means vite again.
+            if rt.running and not rt.serve_static and rt.instance == 1 and is_new_mode(rt.workspace_path):
+                from backend.apps.outputs.static_serve import build_dist_in_background
+                asyncio.create_task(build_dist_in_background(rt.workspace_path, rt.workspace_id))
+            # If the process is already dead, no point keeping it around; just clean up. Otherwise move to the LRU AND SIGSTOP the process tree so it consumes 0% CPU while idle. The matching SIGCONT lives in attach() above.
             if not rt.running:
                 to_reap.append(rt)
             else:
-                self._idle_lru[workspace_id] = rt
-                self._idle_lru.move_to_end(workspace_id)
-                _suspend_process_tree(rt.process)
-                while len(self._idle_lru) > _MAX_IDLE_RUNTIMES:
-                    _, old_rt = self._idle_lru.popitem(last=False)
-                    # Reaping a stopped process: SIGCONT first so the
-                    # SIGTERM in stop() can be delivered cleanly (a
-                    # SIGSTOP'd process can't run its own shutdown).
-                    _resume_process_tree(old_rt.process)
+                self.idle_lru[key] = rt
+                self.idle_lru.move_to_end(key)
+                self.p_idle_since[key] = time.monotonic()
+                suspend_process_tree(rt.process)
+                rt.p_suspended = True
+                while len(self.idle_lru) > MAX_IDLE_RUNTIMES:
+                    old_key, old_rt = self.idle_lru.popitem(last=False)
+                    self.p_idle_since.pop(old_key, None)
+                    # Reaping a stopped process: SIGCONT first so the SIGTERM in stop() can be delivered cleanly (a SIGSTOP'd process can't run its own shutdown).
+                    resume_process_tree(old_rt.process)
                     to_reap.append(old_rt)
             to_idle = rt if rt.running else None
 
-        # Stop any reaped runtimes OUTSIDE the lock. stop() is async and
-        # can take up to _TERMINATE_GRACE_SECONDS; holding the lock for
-        # it would block every other attach/detach.
+        # Stop any reaped runtimes OUTSIDE the lock. stop() is async and can take up to TERMINATE_GRACE_SECONDS; holding the lock for it would block every other attach/detach.
         for old in to_reap:
             try:
                 await old.stop()
             except Exception:
-                logger.exception("failed to reap idle runtime %s", workspace_id)
+                logger.exception("failed to reap idle runtime %s", key)
         if to_idle is not None:
-            logger.debug("workspace %s idled (LRU size now %d)", workspace_id, len(self._idle_lru))
+            logger.debug("workspace %s idled (LRU size now %d)", key, len(self.idle_lru))
 
-    def get(self, workspace_id: str) -> Optional[AppRuntime]:
-        # Active subscribers see the live runtime; idle-pool members
-        # are also accessible so a status probe between detach and
-        # the next attach still works.
-        rt = self.runtimes.get(workspace_id)
+    async def reap_stale_idle(self, ttl_s: float = IDLE_RUNTIME_TTL_S) -> int:
+        """Fully stop idle runtimes parked longer than ttl_s. Frozen is 0% CPU but never 0 cost:
+        each one holds its memory and its port for as long as it sits there, which is the "app is
+        quit but something of it is still around" complaint. Returns how many were stopped."""
+        now = time.monotonic()
+        stale: list[AppRuntime] = []
+        async with self.p_lock:
+            for key in [k for k, t in self.p_idle_since.items() if now - t >= ttl_s]:
+                rt = self.idle_lru.pop(key, None)
+                self.p_idle_since.pop(key, None)
+                if rt is None:
+                    continue
+                resume_process_tree(rt.process)
+                stale.append(rt)
+        for rt in stale:
+            try:
+                await rt.stop()
+            except Exception:
+                logger.exception("failed to stop stale idle runtime")
+        return len(stale)
+
+    def get(self, workspace_id: str, instance: int = 1) -> Optional[AppRuntime]:
+        key = runtime_key(workspace_id, instance)
+        # Active subscribers see the live runtime; idle-pool members are also accessible so a status probe between detach and the next attach still works.
+        rt = self.runtimes.get(key)
         if rt is not None:
             return rt
-        return self._idle_lru.get(workspace_id)
+        return self.idle_lru.get(key)
 
-    def drain_errors_for_path(self, file_path: str) -> list[str]:
-        """If `file_path` falls under one of the live workspace
-        runtimes' workspace_path, drain that workspace's recent
-        build/runtime errors. Returns [] if no workspace owns the path
-        or no errors are queued — caller can treat empty as 'all clear'.
-        Used by agent_manager's post-tool hook so the agent sees vite /
-        babel / uvicorn errors right after a Write/Edit completes."""
+    def p_runtimes_owning(self, file_path: str) -> list[AppRuntime]:
+        """Every runtime whose workspace contains `file_path`, or [] if none does."""
         if not file_path:
             return []
         try:
             abs_path = os.path.abspath(file_path)
         except Exception:
             return []
-        # Walk both active and idle runtimes — the user might have
-        # navigated away from the workspace mid-build, but the agent
-        # could still be editing files; the LRU keeps the runtime alive
-        # for ~3 idle slots.
-        for rt in (*self.runtimes.values(), *self._idle_lru.values()):
+        # Walk both active and idle runtimes; the user might have navigated away from the workspace mid-build, but the agent could still be editing files; the LRU keeps the runtime alive for ~3 idle slots. Aggregate across instances: with two cards of the same app open, either instance's build errors matter to the agent.
+        owning: list[AppRuntime] = []
+        for rt in (*self.runtimes.values(), *self.idle_lru.values()):
             try:
                 ws_root = os.path.abspath(rt.workspace_path)
             except Exception:
                 continue
             if abs_path == ws_root or abs_path.startswith(ws_root + os.sep):
-                return rt.drain_errors()
-        return []
+                owning.append(rt)
+        return owning
 
-    async def restart(self, workspace_id: str, workspace_path: Optional[str] = None) -> Optional[AppRuntime]:
-        rt = self.runtimes.get(workspace_id) or self._idle_lru.get(workspace_id)
+    def drain_errors_for_path(self, file_path: str) -> list[str]:
+        """If `file_path` falls under one of the live workspace
+        runtimes' workspace_path, drain that workspace's recent
+        build/runtime errors. Returns [] if no workspace owns the path
+        or no errors are queued; caller can treat empty as 'all clear'.
+        Used by agent_manager's post-tool hook so the agent sees vite /
+        babel / uvicorn errors right after a Write/Edit completes."""
+        drained: list[str] = []
+        for rt in self.p_runtimes_owning(file_path):
+            drained.extend(rt.drain_errors())
+        return drained
+
+    def drain_frontend_errors_for_path(self, file_path: str) -> list[str]:
+        """The app's console.error lines, for the same post-write note as drain_errors_for_path."""
+        drained: list[str] = []
+        for rt in self.p_runtimes_owning(file_path):
+            drained.extend(rt.drain_frontend_errors())
+        return drained
+
+    def get_render_state_for_workspace(self, workspace_id: str) -> tuple[Optional[str], str]:
+        rt = self.runtimes.get(workspace_id) or self.idle_lru.get(workspace_id)
+        if rt is None:
+            return None, ""
+        return rt.render_state, rt.render_error_text
+
+    def reset_render_state_for_workspace(self, workspace_id: str) -> None:
+        rt = self.runtimes.get(workspace_id) or self.idle_lru.get(workspace_id)
+        if rt is not None:
+            rt.reset_render_state()
+
+    async def restart(self, workspace_id: str, workspace_path: Optional[str] = None, instance: int = 1) -> Optional[AppRuntime]:
+        key = runtime_key(workspace_id, instance)
+        rt = self.runtimes.get(key) or self.idle_lru.get(key)
         if rt is None:
             return None
         if workspace_path:
@@ -894,16 +864,16 @@ class AppRuntimeManager:
         so they can run their own shutdown. Parallel via gather; with the
         per-runtime 3s SIGTERM grace, worst case is one ~3s wait rather than
         N*3s. Idempotent; safe to invoke from multiple shutdown paths."""
-        async with self._lock:
+        async with self.p_lock:
             victims: list[AppRuntime] = []
             for rt in list(self.runtimes.values()):
                 victims.append(rt)
-            for rt in list(self._idle_lru.values()):
-                _resume_process_tree(rt.process)
+            for rt in list(self.idle_lru.values()):
+                resume_process_tree(rt.process)
                 victims.append(rt)
             self.runtimes.clear()
-            self._idle_lru.clear()
-            self._attached.clear()
+            self.idle_lru.clear()
+            self.p_attached.clear()
         if not victims:
             return 0
         await asyncio.gather(

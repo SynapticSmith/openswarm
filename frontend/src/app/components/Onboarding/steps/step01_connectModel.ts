@@ -1,16 +1,17 @@
 import type { OnboardingStep } from './types';
 import { S } from '../selectors';
-import { hasModelConnected } from './skipPredicates';
+import { hasModelConnected, hasFreeTrialActive, freeRunsLow } from './skipPredicates';
 
 export const step01: OnboardingStep = {
   id: 'connect_model',
   stage: 'get_started',
-  index: 1,
-  title: 'Connect an AI model',
-  description: 'This is the brain behind your agents.',
+  // Moved to last in "Get started": the user only meets this after they've seen value, framed as "keep going". Stays suppressed while the free trial is armed and runs aren't low; un-suppresses when they're about to run out.
+  index: 2,
+  title: 'Keep going: connect your model',
+  description: 'Your free runs are limited. Add your own model to keep building.',
   videoSrc: './onboarding-videos/v2/01.mp4',
   videoDurationLabel: '0:24',
-  skipIf: hasModelConnected,
+  skipIf: (s) => hasModelConnected(s) || (hasFreeTrialActive(s) && !freeRunsLow(s)),
   ops: [
     { kind: 'move_to', target: S.sidebarSettingsButton },
     { kind: 'popup', text: 'Pop into Settings.' },
@@ -34,7 +35,7 @@ export const step01: OnboardingStep = {
           label: 'Open Swarm Pro subscription',
           thenOps: [
             { kind: 'move_to', target: S.settingsProSection },
-            { kind: 'popup', text: 'Pick a tier you like.' },
+            { kind: 'popup', text: 'Hit Subscribe and pick a tier.' },
           ],
         },
         {

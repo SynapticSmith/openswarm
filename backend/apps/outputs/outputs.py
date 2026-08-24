@@ -1,191 +1,101 @@
+import asyncio
 import json
 import os
-import re
 import logging
 import mimetypes
-import base64
 from datetime import datetime
 from typing import Optional
 from contextlib import asynccontextmanager
 from fastapi import HTTPException, Query
 from fastapi.responses import Response
 from backend.auth import get_auth_token
-from jsonschema import validate as schema_validate, ValidationError as SchemaValidationError
 from backend.config.Apps import SubApp
 from backend.apps.outputs.models import (
     Output, OutputCreate, OutputUpdate, OutputExecute, OutputExecuteResult,
-    VibeCodeRequest, WorkspaceSeedRequest,
+    VibeCodeRequest, WorkspaceSeedRequest, AgentCreateAppRequest,
+    PublishPreflightRequest, PublishRequest, PublishPreflightResponse,
+    PublishResult, PublishReview,
 )
-from backend.apps.outputs.executor import execute_backend_code, get_code_warnings
+from backend.apps.outputs.code_safety import get_code_warnings
+from backend.apps.outputs.executor import execute_backend_code
+from backend.apps.outputs.publish_capability import check_publish_capability
+from backend.apps.outputs.publish_common import slugify, PublishError
+from backend.apps.outputs.publish_scan import scan_for_publish, quick_ast_gate
+from backend.apps.outputs.publish_build import build_static, collect_bundle
+from backend.apps.outputs.publish_cloud import upload_to_cloud, unpublish_from_cloud
 from backend.apps.outputs.view_builder_templates import (
     VIEW_TEMPLATE_FILES,
     load_app_builder_skill,
     seed_webapp_template_workspace,
 )
 from backend.apps.settings.settings import load_settings
+from backend.config.paths import OUTPUTS_DIR as DATA_DIR, OUTPUTS_WORKSPACE_DIR as WORKSPACE_DIR
+from backend.apps.outputs.html_inject import (
+    get_anthropic_client,
+    validate_against_schema,
+    build_data_injection,
+    inject_data_into_html,
+    backend_url_for_workspace,
+    inject_token_into_relative_urls,
+    decode_data_param,
+)
+from backend.apps.outputs.workspace_io import (
+    load_all,
+    save,
+    load,
+    load_output,
+    resolve_in_workspace,
+    walk_directory,
+    workspace_root,
+    would_shrink_oversize_file,
+)
+from backend.apps.outputs.prompts import VIBE_CODE_SYSTEM_PROMPT
 
 logger = logging.getLogger(__name__)
-
-MODEL_MAP = {
-    "sonnet": "claude-sonnet-4-20250514",
-    "opus": "claude-opus-4-20250514",
-    "haiku": "claude-haiku-4-5-20251001",
-}
-
-
-def _resolve_model(short_name: str) -> str:
-    return MODEL_MAP.get(short_name, short_name)
-
-
-def _get_anthropic_client(api_model: str | None = None):
-    """Create an AsyncAnthropic client using the API key from app settings.
-
-    When `api_model` is provided and carries a 9Router prefix (cc/, cx/, gc/),
-    the client is pointed at 9Router so non-Anthropic aux calls don't 400 on
-    api.anthropic.com. Without an api_model we fall back to the default
-    connection-mode-driven client.
-    """
-    from backend.apps.settings.credentials import (
-        get_anthropic_client,
-        get_anthropic_client_for_model,
-    )
-    settings = load_settings()
-    if api_model:
-        return get_anthropic_client_for_model(settings, api_model)
-    return get_anthropic_client(settings)
-
-
-def _validate_against_schema(data: dict, schema: dict) -> str | None:
-    """Validate *data* against *schema*. Return an error string or None."""
-    try:
-        schema_validate(instance=data, schema=schema)
-        return None
-    except SchemaValidationError as exc:
-        path = " -> ".join(str(p) for p in exc.absolute_path) if exc.absolute_path else "(root)"
-        return f"Schema validation failed at {path}: {exc.message}"
-
-from backend.config.paths import OUTPUTS_DIR as DATA_DIR, OUTPUTS_WORKSPACE_DIR as WORKSPACE_DIR
-
-
-def _build_data_injection(input_json: str, result_json: str, backend_url_json: str = "null") -> str:
-    """Build a <script> tag that sets OUTPUT_INPUT / OUTPUT_BACKEND_RESULT /
-    OUTPUT_BACKEND_URL and listens for postMessage updates.
-
-    OUTPUT_BACKEND_URL is `null` when the app has no live `backend.py`
-    process; otherwise it's `http://localhost:<port>` and app code can
-    `fetch(window.OUTPUT_BACKEND_URL + '/route')` to hit the persistent
-    backend's endpoints."""
-    return (
-        "<script>\n"
-        "(function() {\n"
-        "  window.OUTPUT_INPUT = " + input_json + ";\n"
-        "  window.OUTPUT_BACKEND_RESULT = " + result_json + ";\n"
-        "  window.OUTPUT_BACKEND_URL = " + backend_url_json + ";\n"
-        "  window.addEventListener('message', function(e) {\n"
-        "    if (e.data && e.data.type === 'OUTPUT_DATA') {\n"
-        "      window.OUTPUT_INPUT = e.data.input || {};\n"
-        "      window.OUTPUT_BACKEND_RESULT = e.data.backendResult || null;\n"
-        "      if (e.data.backendUrl !== undefined) window.OUTPUT_BACKEND_URL = e.data.backendUrl;\n"
-        "      window.dispatchEvent(new CustomEvent('output-data-ready'));\n"
-        "    }\n"
-        "  });\n"
-        "})();\n"
-        "</script>"
-    )
-
-
-def _inject_data_into_html(html: str, input_json: str = "{}", result_json: str = "null", backend_url_json: str = "null") -> str:
-    injection = _build_data_injection(input_json, result_json, backend_url_json)
-    if "</head>" in html:
-        return html.replace("</head>", f"{injection}\n</head>", 1)
-    if "<body" in html:
-        return html.replace("<body", f"{injection}\n<body", 1)
-    return f"{injection}\n{html}"
-
-
-def _backend_url_for_workspace(workspace_id: str) -> str:
-    """Return the JSON-encoded backend URL for the given workspace, or
-    "null" if no runtime is active. Cheap inline lookup so serve_workspace_file
-    doesn't have to think about it."""
-    try:
-        from backend.apps.outputs.runtime import manager as runtime_manager
-        rt = runtime_manager.get(workspace_id)
-        if rt and rt.running and rt.port:
-            return json.dumps(f"http://127.0.0.1:{rt.port}")
-    except Exception:
-        logger.exception("backend url lookup failed for %s", workspace_id)
-    return "null"
-
-
-# URL schemes / prefixes that must NOT have ?token= appended. These are either
-# external (CDNs, mailto) or non-network references that the auth middleware
-# never sees. Anything else is treated as a same-origin relative URL pointing
-# at our /api/outputs/.../serve/ subtree, which DOES need the token.
-_ABSOLUTE_URL_PREFIXES = (
-    "http://", "https://", "//", "data:", "blob:",
-    "mailto:", "tel:", "javascript:", "about:", "#",
-)
-
-_HREF_SRC_ATTR_RE = re.compile(
-    r"""(\s(?:href|src))\s*=\s*(["'])([^"']+)\2""",
-    re.IGNORECASE,
-)
-
-
-def _inject_token_into_relative_urls(html: str, token: str) -> str:
-    """Append `?token=<t>` to every relative href/src in the served HTML.
-
-    Browsers strip the parent iframe URL's query string before resolving
-    relative `<link href="styles.css">` / `<script src="x.js">`, so without
-    this rewrite the sub-resource fetch lands at the auth middleware with no
-    credentials and gets a 401. Idempotent: skips URLs that already carry a
-    `token=` param. Skips absolute URLs (CDN, data:, etc.) — see prefix list.
-    """
-    if not token:
-        return html
-
-    def _patch(match: re.Match) -> str:
-        attr, quote, url = match.group(1), match.group(2), match.group(3)
-        lowered = url.lower().lstrip()
-        if lowered.startswith(_ABSOLUTE_URL_PREFIXES):
-            return match.group(0)
-        if "token=" in url:
-            return match.group(0)
-        # Split off any hash fragment so `?token=` lands in the query, not in
-        # the fragment: `page.html?v=1#sec` → `page.html?v=1&token=X#sec`.
-        hash_idx = url.find("#")
-        if hash_idx >= 0:
-            base, frag = url[:hash_idx], url[hash_idx:]
-        else:
-            base, frag = url, ""
-        sep = "&" if "?" in base else "?"
-        return f'{attr}={quote}{base}{sep}token={token}{frag}{quote}'
-
-    return _HREF_SRC_ATTR_RE.sub(_patch, html)
-
-
-def _decode_data_param(d: str) -> tuple[str, str]:
-    """Decode the base64-encoded _d query param into (input_json, result_json)."""
-    try:
-        decoded = json.loads(base64.b64decode(d))
-        input_json = json.dumps(decoded.get("i", {}))
-        result_json = json.dumps(decoded.get("r", None))
-        return input_json, result_json
-    except Exception:
-        return "{}", "null"
 
 
 @asynccontextmanager
 async def outputs_lifespan():
     os.makedirs(DATA_DIR, exist_ok=True)
     os.makedirs(WORKSPACE_DIR, exist_ok=True)
+    # One-time sweep: an app whose record vanished still has its work on disk, and no way for the user to know it is there.
+    try:
+        from backend.apps.outputs.recover_orphaned_apps import recover_orphaned_apps
+        recover_orphaned_apps()
+    except Exception:
+        logger.exception("orphaned-app recovery failed; apps stay hidden but nothing else breaks")
+    # Ghosts from a session that died badly keep running forever: stop_all only fires on a clean
+    # shutdown, and the port-collision path routes AROUND a squatter instead of killing it. Measured
+    # on a dev box: runtimes still alive after 2 days 19 hours. Boot is the one safe moment, since we
+    # have not spawned any of our own yet.
+    try:
+        from backend.apps.outputs.reap_ghost_runtimes import reap_ghost_runtimes
+        ghosts = reap_ghost_runtimes()
+        if ghosts:
+            logger.warning("outputs lifespan: reaped %d ghost runtime(s) from a previous session", ghosts)
+    except Exception:
+        logger.exception("ghost-runtime reap failed; stale processes stay but boot continues")
+    # The boot reap catches ghosts from a PREVIOUS session, but a session can live for days: this
+    # sweep keeps catching them while we run (another backend dying leaves orphans mid-session) and
+    # retires idle runtimes past their TTL, so "quit but still around" has a bounded lifetime.
+    async def p_periodic_sweep() -> None:
+        from backend.apps.outputs.reap_ghost_runtimes import reap_ghost_runtimes
+        from backend.apps.outputs.runtime import manager as p_sweep_manager
+        while True:
+            await asyncio.sleep(600)
+            try:
+                ghosts = await asyncio.to_thread(reap_ghost_runtimes)
+                stale = await p_sweep_manager.reap_stale_idle()
+                if ghosts or stale:
+                    logger.info("periodic sweep: %d ghost(s) reaped, %d stale idle runtime(s) stopped", ghosts, stale)
+            except Exception:
+                logger.exception("periodic sweep failed; will retry next interval")
+    p_sweep_task = asyncio.create_task(p_periodic_sweep())
     try:
         yield
     finally:
-        # Reap every per-app subprocess. Without this each `bash run.sh`
-        # (and its vite/uvicorn descendants) reparents to PID 1 when the
-        # main backend dies, leaving ghost listeners on the .env-pinned
-        # ports that block the next OpenSwarm launch's reload preview.
+        p_sweep_task.cancel()
+        # Reap every per-app subprocess. Without this each `bash run.sh` (and its vite/uvicorn descendants) reparents to PID 1 when the main backend dies, leaving ghost listeners on the .env-pinned ports that block the next OpenSwarm launch's reload preview.
         try:
             from backend.apps.outputs.runtime import manager as runtime_manager
             killed = await runtime_manager.stop_all()
@@ -198,168 +108,60 @@ async def outputs_lifespan():
 outputs = SubApp("outputs", outputs_lifespan)
 
 
-def _load_all() -> list[Output]:
-    result = []
-    if not os.path.exists(DATA_DIR):
-        return result
-    for fname in os.listdir(DATA_DIR):
-        if fname.endswith(".json"):
-            with open(os.path.join(DATA_DIR, fname)) as f:
-                result.append(Output(**json.load(f)))
-    return result
-
-
-def _save(output: Output):
-    with open(os.path.join(DATA_DIR, f"{output.id}.json"), "w") as f:
-        json.dump(output.model_dump(), f, indent=2)
-
-
-def _load(output_id: str) -> Output:
-    path = os.path.join(DATA_DIR, f"{output_id}.json")
-    if not os.path.exists(path):
-        raise HTTPException(status_code=404, detail="Output not found")
-    with open(path) as f:
-        return Output(**json.load(f))
-
-
-def load_output(output_id: str) -> Output | None:
-    """Public helper for other modules to resolve an output by ID."""
-    path = os.path.join(DATA_DIR, f"{output_id}.json")
-    if not os.path.exists(path):
-        return None
-    with open(path) as f:
-        return Output(**json.load(f))
-
-
-# Build/install/cache directories that the polling endpoint must never
-# descend into. Without this skip-list the workspace endpoint reads
-# `node_modules/` (300 MB of MUI source, when it's a real dir and not a
-# symlink), `.venv/` (10k+ Python files from the hardlinked cache),
-# `__pycache__/`, `dist/`, `.git/`, etc — every 2 seconds while the
-# agent is active. Result: backend CPU pegged on JSON-serializing
-# auto-generated chunks the frontend will then throw away. The frontend
-# already filters these for display; this skip is the real fix.
-_WALK_SKIP_DIRS = frozenset({
-    "node_modules",
-    ".vite",
-    ".vite-cache",
-    ".vite_cache",
-    ".git",
-    "dist",
-    ".next",
-    "__pycache__",
-    ".venv",
-    "venv",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-})
-
-# Cap per-file response size at 256 KB. Hand-written source rarely
-# exceeds this; auto-generated bundles routinely run into the MBs and
-# they're not what the user/agent is editing. Anything over the cap
-# returns a truncated stub the frontend treats as "open the file
-# directly to see full contents."
-_WALK_MAX_FILE_BYTES = 256 * 1024
-
-
-def _walk_directory(folder: str) -> dict[str, str]:
-    """Walk a directory tree and return {relative_path: content} for all
-    text files the user is actually authoring. Skips build/install
-    directories AND truncates oversize files — both critical for the
-    polling endpoint, which is called every 2 s while the agent is
-    writing code and would otherwise serialize hundreds of MB per poll."""
-    files: dict[str, str] = {}
-    if not os.path.isdir(folder):
-        return files
-    for root, dirs, filenames in os.walk(folder):
-        # Mutate `dirs` in place — that's how os.walk skips a subtree.
-        # Doing it here means we never even stat the children, so a
-        # 10k-file `.venv/` costs ~one stat (on the dir itself) instead
-        # of 10k.
-        dirs[:] = [d for d in dirs if d not in _WALK_SKIP_DIRS]
-        for fname in filenames:
-            full_path = os.path.join(root, fname)
-            # Normalize to forward-slash keys so the frontend's
-            # `path.split('/')` and `.startsWith(prefix)` checks work
-            # the same on Windows (where os.sep is '\\') as on macOS.
-            # Without this, every workspace file came back as
-            # `backend\\app.py` on Windows and the file tree silently
-            # mis-parsed.
-            rel_path = os.path.relpath(full_path, folder).replace(os.sep, "/")
-            try:
-                # Stat first — cheap, lets us skip giant files without
-                # opening + reading them.
-                size = os.path.getsize(full_path)
-                if size > _WALK_MAX_FILE_BYTES:
-                    files[rel_path] = (
-                        f"// [openswarm] file truncated ({size} bytes > "
-                        f"{_WALK_MAX_FILE_BYTES} byte cap). Open directly "
-                        f"to view full contents."
-                    )
-                    continue
-                with open(full_path) as f:
-                    files[rel_path] = f.read()
-            except Exception:
-                pass
-    return files
-
-
-# ---------------------------------------------------------------------------
-# File-serving endpoints (for iframe preview with multi-file support)
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------- File-serving endpoints (for iframe preview with multi-file support) ---------------------------------------------------------------------------
 
 @outputs.router.get("/workspace/{workspace_id}/serve/{filepath:path}")
-async def serve_workspace_file(workspace_id: str, filepath: str, _d: str = ""):
+async def serve_workspace_file(workspace_id: str, filepath: str, p_d: str = ""):
     """Serve a file from a workspace folder. For index.html, inject OUTPUT data."""
     folder = os.path.join(WORKSPACE_DIR, workspace_id)
-    full_path = os.path.normpath(os.path.join(folder, filepath))
-    if not full_path.startswith(os.path.normpath(folder)):
+    full_path = resolve_in_workspace(folder, filepath)
+    if full_path is None:
         raise HTTPException(status_code=403, detail="Path traversal not allowed")
     if not os.path.isfile(full_path):
         raise HTTPException(status_code=404, detail="File not found")
 
-    with open(full_path) as f:
-        content = f.read()
+    # endswith, not equality: serve-mode delivers frontend/dist/index.html through this same route and needs the identical injection + token rewrite (ENG-209).
+    if filepath.endswith("index.html"):
+        with open(full_path) as f:
+            content = f.read()
+        input_json, result_json = decode_data_param(p_d) if p_d else ("{}", "null")
+        backend_url_json = backend_url_for_workspace(workspace_id)
+        content = inject_data_into_html(content, input_json, result_json, backend_url_json, with_runtime=True)
+        # Iframe sub-resource fetches (<link>, <script src>, <img>) drop the parent's ?token= query string, so rewrite the HTML to put the token back on every relative URL; otherwise sub-resources 401.
+        content = inject_token_into_relative_urls(content, get_auth_token())
+        mime, _ = mimetypes.guess_type(filepath)
+        return Response(content=content, media_type=mime or "text/plain")
 
-    if filepath == "index.html":
-        input_json, result_json = _decode_data_param(_d) if _d else ("{}", "null")
-        backend_url_json = _backend_url_for_workspace(workspace_id)
-        content = _inject_data_into_html(content, input_json, result_json, backend_url_json)
-        # Iframe sub-resource fetches (<link>, <script src>, <img>) drop the
-        # parent's ?token= query string, so rewrite the HTML to put the token
-        # back on every relative URL — otherwise sub-resources 401.
-        content = _inject_token_into_relative_urls(content, get_auth_token())
-
+    # Binary-safe for everything else: a built bundle carries fonts and images that a text read would corrupt.
+    with open(full_path, "rb") as f:
+        raw = f.read()
     mime, _ = mimetypes.guess_type(filepath)
-    return Response(content=content, media_type=mime or "text/plain")
+    return Response(content=raw, media_type=mime or "application/octet-stream")
 
 
 @outputs.router.get("/{output_id}/serve/{filepath:path}")
-async def serve_output_file(output_id: str, filepath: str, _d: str = ""):
+async def serve_output_file(output_id: str, filepath: str, p_d: str = ""):
     """Serve a file from a saved output's files dict. For index.html, inject OUTPUT data."""
-    output = _load(output_id)
+    output = load(output_id)
     content = output.files.get(filepath)
     if content is None:
         raise HTTPException(status_code=404, detail="File not found in output")
 
     if filepath == "index.html":
-        input_json, result_json = _decode_data_param(_d) if _d else ("{}", "null")
-        backend_url_json = _backend_url_for_workspace(output.workspace_id) if output.workspace_id else "null"
-        content = _inject_data_into_html(content, input_json, result_json, backend_url_json)
-        content = _inject_token_into_relative_urls(content, get_auth_token())
+        input_json, result_json = decode_data_param(p_d) if p_d else ("{}", "null")
+        backend_url_json = backend_url_for_workspace(output.workspace_id) if output.workspace_id else "null"
+        content = inject_data_into_html(content, input_json, result_json, backend_url_json, with_runtime=True)
+        content = inject_token_into_relative_urls(content, get_auth_token())
 
     mime, _ = mimetypes.guess_type(filepath)
     return Response(content=content, media_type=mime or "text/plain")
 
 
-# ---------------------------------------------------------------------------
-# CRUD + workspace endpoints
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------- CRUD + workspace endpoints ---------------------------------------------------------------------------
 
 @outputs.router.get("/list")
 async def list_outputs():
-    return {"outputs": [o.model_dump() for o in _load_all()]}
+    return {"outputs": [o.model_dump() for o in load_all()]}
 
 
 @outputs.router.get("/workspace/{workspace_id}")
@@ -369,7 +171,7 @@ async def read_workspace(workspace_id: str):
     if not os.path.isdir(folder):
         raise HTTPException(status_code=404, detail="Workspace not found")
 
-    files = _walk_directory(folder)
+    files, truncated = walk_directory(folder)
 
     meta = None
     if "meta.json" in files:
@@ -378,49 +180,36 @@ async def read_workspace(workspace_id: str):
         except (json.JSONDecodeError, ValueError):
             pass
 
-    # Include `path` so the frontend can rehydrate without re-calling /seed.
-    # /seed unconditionally overwrites, which would clobber any in-progress edits
-    # the agent made since the last save.
-    return {"files": files, "meta": meta, "path": os.path.abspath(folder)}
+    # Include `path` so the frontend can rehydrate without re-calling /seed. /seed unconditionally overwrites, which would clobber any in-progress edits the agent made since the last save. `truncated` lists oversize files omitted from `files` so the editor shows them read-only instead of writing back a stub.
+    return {"files": files, "meta": meta, "path": os.path.abspath(folder), "truncated": truncated}
 
 
-def sync_output_from_meta_json(workspace_id: str) -> bool:
-    """Read meta.json from the workspace folder; if it has a non-empty
-    name or description that differs from the linked Output row, update
-    the row. Returns True if anything changed.
-
-    Idempotent and best-effort: missing workspace, missing meta.json,
-    malformed JSON, or no linked Output all return False silently.
-
-    Why this exists: the Apps editor's React component polls meta.json
-    every few seconds and propagates name/description into the Output
-    via autosave. The canvas-chat App Builder launch has no such
-    poller, so apps stayed named "Untitled App" forever even after
-    the agent wrote a real name into meta.json. Calling this from the
-    session-complete hook closes that gap on the one event we know
-    fires exactly once per session.
-    """
+def sync_output_from_meta_json(workspace_id: str, fallback_name: str | None = None) -> bool:
+    """Sync the Output row's name/description from meta.json (or fallback_name when
+    meta.json has no name). Only overwrites placeholder values; user renames win."""
     try:
         folder = os.path.join(WORKSPACE_DIR, workspace_id)
         meta_path = os.path.join(folder, "meta.json")
-        if not os.path.exists(meta_path):
-            return False
-        with open(meta_path) as f:
-            meta = json.load(f)
-        if not isinstance(meta, dict):
-            return False
-        name = str(meta.get("name") or "").strip()
-        description = str(meta.get("description") or "").strip()
+        name = ""
+        description = ""
+        if os.path.exists(meta_path):
+            try:
+                with open(meta_path) as f:
+                    meta = json.load(f)
+                if isinstance(meta, dict):
+                    name = str(meta.get("name") or "").strip()
+                    description = str(meta.get("description") or "").strip()
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
+        if not name and fallback_name:
+            name = str(fallback_name).strip()
         if not name and not description:
             return False
-        matching = [o for o in _load_all() if o.workspace_id == workspace_id]
+        matching = [o for o in load_all() if o.workspace_id == workspace_id]
         if not matching:
             return False
         output = matching[0]
         changed = False
-        # Only overwrite the default placeholder ("Untitled App" / "") so a
-        # user who explicitly renamed the app in the UI isn't clobbered by
-        # a stale meta.json from a prior agent turn.
         if name and output.name in ("", "Untitled App") and output.name != name:
             output.name = name
             changed = True
@@ -429,10 +218,8 @@ def sync_output_from_meta_json(workspace_id: str) -> bool:
             changed = True
         if changed:
             output.updated_at = datetime.now().isoformat()
-            _save(output)
+            save(output)
         return changed
-    except (OSError, json.JSONDecodeError, ValueError):
-        return False
     except Exception:
         logger.exception("sync_output_from_meta_json failed for %s", workspace_id)
         return False
@@ -465,18 +252,18 @@ def ensure_webapp_workspace_seeded_and_registered(
         os.makedirs(folder, exist_ok=True)
         already_seeded = os.path.exists(os.path.join(folder, "run.sh"))
         if not already_seeded:
-            from backend.apps.outputs.runtime import _find_free_port
-            frontend_port = _find_free_port()
+            from backend.apps.outputs.runtime import find_free_port
+            frontend_port = find_free_port()
             seed_webapp_template_workspace(folder, frontend_port)
-            with open(os.path.join(folder, "SKILL.md"), "w") as f:
+            with open(os.path.join(folder, "SKILL.md"), "w", encoding="utf-8") as f:
                 f.write(load_app_builder_skill())
-        existing = [o for o in _load_all() if o.workspace_id == workspace_id]
+        existing = [o for o in load_all() if o.workspace_id == workspace_id]
         if existing:
             output = existing[0]
             if session_id and output.session_id != session_id:
                 output.session_id = session_id
                 output.updated_at = datetime.now().isoformat()
-                _save(output)
+                save(output)
             return output.id
         now = datetime.now().isoformat()
         output = Output(
@@ -489,11 +276,52 @@ def ensure_webapp_workspace_seeded_and_registered(
             created_at=now,
             updated_at=now,
         )
-        _save(output)
+        save(output)
         return output.id
     except Exception:
         logger.exception("ensure_webapp_workspace_seeded_and_registered failed for %s", workspace_id)
         return None
+
+
+@outputs.router.post("/agent-create")
+async def agent_create_app(body: AgentCreateAppRequest):
+    """The CreateApp MCP tool's backend: seed a webapp-template workspace, register
+    the Output linked to the calling agent session, name it, and broadcast so the
+    dashboard drops a live card next to the agent. Any agent, any mode."""
+    from uuid import uuid4
+    workspace_id = uuid4().hex
+    folder = os.path.join(WORKSPACE_DIR, workspace_id)
+    output_id = ensure_webapp_workspace_seeded_and_registered(
+        workspace_id=workspace_id,
+        folder=folder,
+        session_id=body.parent_session_id or None,
+    )
+    if not output_id:
+        raise HTTPException(status_code=500, detail="workspace seed/registration failed")
+    output = load(output_id)
+    output.name = body.name.strip() or "Untitled App"
+    output.description = body.description.strip()
+    output.updated_at = datetime.now().isoformat()
+    save(output)
+    # Keep meta.json in agreement so the agent's own naming pass and the sidebar read the same values.
+    try:
+        with open(os.path.join(folder, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": output.name, "description": output.description}, f, indent=2)
+    except OSError:
+        logger.exception("agent-create meta.json write failed for %s", workspace_id)
+    from backend.apps.agents.core.ws_manager import ws_manager
+    try:
+        await ws_manager.broadcast_global("agent:output_upserted", {
+            "output": output.model_dump(mode="json"),
+        })
+    except Exception:
+        logger.exception("agent-create output_upserted broadcast failed")
+    # The reference isn't returned here: it's written to <folder>/SKILL.md at seed time and the agent reads it on demand, keeping the ~6.5k-token blob out of both this response and the agent transcript.
+    return {
+        "ok": True,
+        "output_id": output_id,
+        "path": os.path.abspath(folder),
+    }
 
 
 @outputs.router.post("/workspace/seed")
@@ -512,7 +340,7 @@ async def seed_workspace(body: WorkspaceSeedRequest):
       openswarm-ai/webapp-template snapshot (React + Vite + TS frontend
       with an optional FastAPI backend) into the workspace, allocates a
       free FRONTEND_PORT and writes it into both `.env` and
-      `.env.example`. BACKEND_PORT stays NONE — the agent opts in with
+      `.env.example`. BACKEND_PORT stays NONE; the agent opts in with
       `bash backend_init.sh`. Runtime spawn flips to `bash run.sh` and
       the preview pane points at `http://localhost:{FRONTEND_PORT}/`.
       `body.files` is ignored in this mode; the snapshot is the source
@@ -521,51 +349,35 @@ async def seed_workspace(body: WorkspaceSeedRequest):
     folder = os.path.join(WORKSPACE_DIR, body.workspace_id)
     os.makedirs(folder, exist_ok=True)
 
-    # An explicit non-empty `files` payload means the caller has flat-mode
-    # content to write (a saved legacy Output being reseeded). Don't
-    # clobber that with the React template even if template_mode is the
-    # new default — the migration helper has its own path for that.
+    # An explicit non-empty `files` payload means the caller has flat-mode content to write (a saved legacy Output being reseeded). Don't clobber that with the React template even if template_mode is the new default; the migration helper has its own path for that.
     effective_mode = body.template_mode
     if body.files:
         effective_mode = "flat"
 
     if effective_mode == "webapp_template":
-        # Idempotency guard: re-seeding an existing webapp_template
-        # workspace would clobber the agent's edits (the helper uses
-        # dirs_exist_ok=True + copytree). If `run.sh` already exists,
-        # the workspace was seeded on a previous visit — skip the file
-        # copy and only re-derive the frontend port from .env.
-        from backend.apps.outputs.runtime import _find_free_port, _read_env_value
+        # Idempotency guard: re-seeding an existing webapp_template workspace would clobber the agent's edits (the helper uses dirs_exist_ok=True + copytree). If `run.sh` already exists, the workspace was seeded on a previous visit; skip the file copy and only re-derive the frontend port from .env.
+        from backend.apps.outputs.runtime import find_free_port, read_env_value
         already_seeded = os.path.exists(os.path.join(folder, "run.sh"))
         if already_seeded:
-            fp_raw = _read_env_value(os.path.join(folder, ".env"), "FRONTEND_PORT")
+            fp_raw = read_env_value(os.path.join(folder, ".env"), "FRONTEND_PORT")
             try:
-                frontend_port = int(fp_raw) if fp_raw else _find_free_port()
+                frontend_port = int(fp_raw) if fp_raw else find_free_port()
             except (TypeError, ValueError):
-                frontend_port = _find_free_port()
+                frontend_port = find_free_port()
         else:
-            frontend_port = _find_free_port()
+            frontend_port = find_free_port()
             seed_webapp_template_workspace(folder, frontend_port)
-            # SKILL.md still goes in workspace root — agent reads it for
-            # context. Live content (user-editable via Skills page) is
-            # injected into the system prompt regardless.
-            with open(os.path.join(folder, "SKILL.md"), "w") as f:
+            # SKILL.md still goes in workspace root; agent reads it for context. Live content (user-editable via Skills page) is injected into the system prompt regardless.
+            with open(os.path.join(folder, "SKILL.md"), "w", encoding="utf-8") as f:
                 f.write(load_app_builder_skill())
         meta = body.meta or {}
         if body.meta and not already_seeded:
-            with open(os.path.join(folder, "meta.json"), "w") as f:
+            with open(os.path.join(folder, "meta.json"), "w", encoding="utf-8") as f:
                 json.dump(body.meta, f, indent=2)
-        # Create (or look up) the Output record so the app appears in
-        # the Apps sidebar the moment the user kicks off generation.
-        # Previously the record only landed when the editor's autosave
-        # fired, which itself was gated on `files['index.html']` being
-        # non-empty (a flat-template invariant) — meaning React+Vite
-        # apps that navigated-away mid-build had no way back. The record
-        # is a thin pointer (name + workspace_id); the workspace itself
-        # remains the source of truth for the code.
+        # Create (or look up) the Output record so the app appears in the Apps sidebar the moment the user kicks off generation. Previously the record only landed when the editor's autosave fired, which itself was gated on `files['index.html']` being non-empty (a flat-template invariant); meaning React+Vite apps that navigated-away mid-build had no way back. The record is a thin pointer (name + workspace_id); the workspace itself remains the source of truth for the code.
         output_id: Optional[str] = None
         try:
-            existing = [o for o in _load_all() if o.workspace_id == body.workspace_id]
+            existing = [o for o in load_all() if o.workspace_id == body.workspace_id]
             if existing:
                 output_id = existing[0].id
             else:
@@ -579,7 +391,7 @@ async def seed_workspace(body: WorkspaceSeedRequest):
                     created_at=now,
                     updated_at=now,
                 )
-                _save(output)
+                save(output)
                 output_id = output.id
         except Exception:
             logger.exception("seed-time Output create failed for %s", body.workspace_id)
@@ -591,77 +403,76 @@ async def seed_workspace(body: WorkspaceSeedRequest):
             "already_seeded": already_seeded,
         }
 
-    # Legacy flat path — unchanged.
+    # Legacy flat path. Seed only fills in MISSING files; it never overwrites what's already on disk. A reopen re-sends the inline output.files snapshot, which lags behind whatever the agent just wrote to the workspace; writing it back reverted every edited file (new files survived, edited ones snapped to the snapshot). Disk wins once an app exists.
     if body.files:
         for rel_path, content in body.files.items():
-            full_path = os.path.normpath(os.path.join(folder, rel_path))
-            if not full_path.startswith(os.path.normpath(folder)):
+            full_path = resolve_in_workspace(folder, rel_path)
+            if full_path is None:
+                continue
+            if os.path.exists(full_path):
                 continue
             os.makedirs(os.path.dirname(full_path), exist_ok=True)
-            with open(full_path, "w") as f:
+            with open(full_path, "w", encoding="utf-8") as f:
                 f.write(content)
     else:
         for rel_path, content in VIEW_TEMPLATE_FILES.items():
             full_path = os.path.join(folder, rel_path)
-            with open(full_path, "w") as f:
+            if os.path.exists(full_path):
+                continue
+            with open(full_path, "w", encoding="utf-8") as f:
                 f.write(content)
 
-    # Seed the workspace's SKILL.md with the LIVE skill content so an
-    # agent that Reads SKILL.md sees the same text the Skills page shows.
-    # Snapshot at workspace creation; subsequent edits don't rewrite
-    # already-seeded workspaces (the system-prompt injection in
-    # agent_manager reads live, so the agent always has the latest
-    # rules regardless of this on-disk copy).
-    with open(os.path.join(folder, "SKILL.md"), "w") as f:
-        f.write(load_app_builder_skill())
+    # SKILL.md is a creation-time snapshot; the live rules reach the agent via the system-prompt injection regardless, so never rewrite an existing one.
+    skill_path = os.path.join(folder, "SKILL.md")
+    if not os.path.exists(skill_path):
+        with open(skill_path, "w", encoding="utf-8") as f:
+            f.write(load_app_builder_skill())
 
     if body.meta:
-        with open(os.path.join(folder, "meta.json"), "w") as f:
-            json.dump(body.meta, f, indent=2)
+        meta_path = os.path.join(folder, "meta.json")
+        if not os.path.exists(meta_path):
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump(body.meta, f, indent=2)
 
     return {"path": os.path.abspath(folder), "template_mode": "flat"}
 
 
-# ---------------------------------------------------------------------------
-# Persistent app-backend runtime control. backend.py runs as a long-lived
-# subprocess for the lifetime of the App being open; auto-allocated port,
-# log streaming via WebSocket. See runtime.py for the manager.
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------- Persistent app-backend runtime control. backend.py runs as a long-lived subprocess for the lifetime of the App being open; auto-allocated port, log streaming via WebSocket. See runtime.py for the manager. ---------------------------------------------------------------------------
 
 
-def _runtime_status_payload(workspace_id: str) -> dict:
+def runtime_status_payload(workspace_id: str, instance: int = 1) -> dict:
     from backend.apps.outputs.runtime import manager as runtime_manager
-    from backend.apps.outputs.runtime import _is_new_mode
-    rt = runtime_manager.get(workspace_id)
+    from backend.apps.outputs.runtime import is_new_mode
+    rt = runtime_manager.get(workspace_id, instance)
     if not rt:
-        # Even without a live runtime, the editor needs is_new_mode to
-        # decide whether the preview pane should fall back to the legacy
-        # /serve/index.html URL (old-mode flat workspaces) or show the
-        # "starting preview…" placeholder (new-mode webapp_template).
-        # Compute from disk so a failed runtime/start still gives the
-        # client the right hint instead of dumping it onto a 404.
+        # Even without a live runtime, the editor needs is_new_mode to decide whether the preview pane should fall back to the legacy /serve/index.html URL (old-mode flat workspaces) or show the "starting preview…" placeholder (new-mode webapp_template). Compute from disk so a failed runtime/start still gives the client the right hint instead of dumping it onto a 404.
         folder = os.path.join(WORKSPACE_DIR, workspace_id)
-        is_new = _is_new_mode(folder) if os.path.isdir(folder) else False
+        is_new = is_new_mode(folder) if os.path.isdir(folder) else False
         return {
             "running": False,
+            "ready": False,
             "port": None,
+            "serving_url": None,
             "has_backend_file": False,
             "backend_url": None,
             "frontend_port": None,
             "frontend_url": None,
             "is_new_mode": is_new,
         }
+    # The one address a client can actually open (ENG-190: `port` is the OPTIONAL API backend, which legitimately 404s at /, and readers kept treating it as the app).
+    serving_url = rt.frontend_url if rt.is_new_mode else (f"http://127.0.0.1:{rt.port}" if rt.ready and rt.port else None)
     return {
         "running": rt.running,
+        # 'spawned' vs 'serving': ready flips only once the primary port answered the bind poll (and un-flips when the process dies or is frozen).
+        "ready": rt.ready,
+        # True when the app is served as a built bundle with no dev-server process (ENG-209).
+        "serve_static": rt.serve_static,
         "port": rt.port,
+        "serving_url": serving_url,
         "has_backend_file": rt.has_backend_file,
-        # For old-mode: backend.py serves; backend_url is its port. For
-        # new-mode: backend.py is optional (gated by BACKEND_PORT!=NONE);
-        # only populated if the agent ran bash backend_init.sh.
+        # For old-mode: backend.py serves; backend_url is its port. For new-mode: backend.py is optional (gated by BACKEND_PORT!=NONE); only populated if the agent ran bash backend_init.sh. 404 at / is NORMAL here: it serves /api routes, not the app.
         "backend_url": f"http://127.0.0.1:{rt.port}" if rt.running and rt.port else None,
-        # New-mode only: where the Vite dev server is reachable.
-        # Old-mode workspaces report null and the editor falls back to
-        # the legacy /api/outputs/workspace/{ws}/serve/... path.
+        # New-mode only: where the Vite dev server is reachable. Old-mode workspaces report null and the editor falls back to the legacy /api/outputs/workspace/{ws}/serve/... path.
         "frontend_port": rt.frontend_port,
         "frontend_url": rt.frontend_url if rt.running else None,
         "is_new_mode": rt.is_new_mode,
@@ -669,40 +480,83 @@ def _runtime_status_payload(workspace_id: str) -> dict:
 
 
 @outputs.router.post("/workspace/{workspace_id}/runtime/start")
-async def runtime_start(workspace_id: str):
+async def runtime_start(workspace_id: str, instance: int = 1):
     folder = os.path.join(WORKSPACE_DIR, workspace_id)
     if not os.path.isdir(folder):
         raise HTTPException(status_code=404, detail="Workspace not found")
     from backend.apps.outputs.runtime import manager as runtime_manager
-    await runtime_manager.attach(workspace_id, os.path.abspath(folder))
-    return _runtime_status_payload(workspace_id)
+    await runtime_manager.attach(workspace_id, os.path.abspath(folder), instance)
+    return runtime_status_payload(workspace_id, instance)
 
 
 @outputs.router.post("/workspace/{workspace_id}/runtime/stop")
-async def runtime_stop(workspace_id: str):
+async def runtime_stop(workspace_id: str, instance: int = 1):
     from backend.apps.outputs.runtime import manager as runtime_manager
-    await runtime_manager.detach(workspace_id)
-    return _runtime_status_payload(workspace_id)
+    await runtime_manager.detach(workspace_id, instance)
+    return runtime_status_payload(workspace_id, instance)
 
 
 @outputs.router.post("/workspace/{workspace_id}/runtime/restart")
-async def runtime_restart(workspace_id: str):
+async def runtime_restart(workspace_id: str, instance: int = 1):
     folder = os.path.join(WORKSPACE_DIR, workspace_id)
     if not os.path.isdir(folder):
         raise HTTPException(status_code=404, detail="Workspace not found")
     from backend.apps.outputs.runtime import manager as runtime_manager
-    # Restart only if something's attached; otherwise this is a no-op
-    # silently (a hard-reload click while the runtime was already torn
-    # down — we'd rather not silently respawn an orphan).
-    rt = runtime_manager.get(workspace_id)
+    # Restart only if something's attached; otherwise this is a no-op silently (a hard-reload click while the runtime was already torn down; we'd rather not silently respawn an orphan).
+    rt = runtime_manager.get(workspace_id, instance)
     if rt:
-        await runtime_manager.restart(workspace_id, os.path.abspath(folder))
-    return _runtime_status_payload(workspace_id)
+        await runtime_manager.restart(workspace_id, os.path.abspath(folder), instance)
+    return runtime_status_payload(workspace_id, instance)
 
 
 @outputs.router.get("/workspace/{workspace_id}/runtime/status")
-async def runtime_get_status(workspace_id: str):
-    return _runtime_status_payload(workspace_id)
+async def runtime_get_status(workspace_id: str, instance: int = 1):
+    return runtime_status_payload(workspace_id, instance)
+
+
+@outputs.router.post("/workspace/{workspace_id}/runtime/report-error")
+async def runtime_report_error(workspace_id: str, body: dict, instance: int = 1):
+    from backend.apps.outputs.runtime import manager as runtime_manager
+    rt = runtime_manager.get(workspace_id, instance)
+    if rt is None:
+        return {"ok": False, "recorded": 0}
+    message = (body.get("message") or "").strip()
+    component_stack = (body.get("componentStack") or "").strip()
+    if not message:
+        return {"ok": False, "recorded": 0}
+    composed = message
+    if component_stack:
+        composed = f"{composed}\n{component_stack}"
+    rt.set_render_error(composed)
+    return {"ok": True, "recorded": 1}
+
+
+@outputs.router.post("/workspace/{workspace_id}/runtime/console-log")
+async def runtime_console_log(workspace_id: str, body: dict, instance: int = 1):
+    """Fold webview console lines into the runtime's terminal stream so they reach the Terminal panes AND the agent-readable .openswarm/terminal.log. Renderer batches; body is {lines: [{level, text}, ...]}."""
+    from backend.apps.outputs.runtime import manager as runtime_manager
+    rt = runtime_manager.get(workspace_id, instance)
+    if rt is None:
+        return {"ok": False, "recorded": 0}
+    lines = body.get("lines") or []
+    recorded = 0
+    for entry in lines[:200]:
+        text = str(entry.get("text") or "").strip()
+        if not text:
+            continue
+        rt.record_frontend_log(str(entry.get("level") or "log"), text)
+        recorded += 1
+    return {"ok": True, "recorded": recorded}
+
+
+@outputs.router.post("/workspace/{workspace_id}/runtime/report-ready")
+async def runtime_report_ready(workspace_id: str, instance: int = 1):
+    from backend.apps.outputs.runtime import manager as runtime_manager
+    rt = runtime_manager.get(workspace_id, instance)
+    if rt is None:
+        return {"ok": False}
+    rt.set_render_ok()
+    return {"ok": True}
 
 
 @outputs.router.post("/shutdown-all")
@@ -722,18 +576,15 @@ async def write_workspace_file(workspace_id: str, filepath: str, body: dict):
     folder = os.path.join(WORKSPACE_DIR, workspace_id)
     if not os.path.isdir(folder):
         raise HTTPException(status_code=404, detail="Workspace not found")
-    folder_norm = os.path.normpath(folder)
-    full_path = os.path.normpath(os.path.join(folder, filepath))
-    # `startswith(folder_norm + os.sep)` (not just folder_norm) so a workspace
-    # `abc-123` can't be tricked into writing into a sibling `abc-1234-evil` —
-    # prefix-string collision rather than path-component containment. Today's
-    # UUID-format ids make the collision unlikely in practice, but the check
-    # is one character and immunizes future id schemes.
-    if full_path != folder_norm and not full_path.startswith(folder_norm + os.sep):
+    full_path = resolve_in_workspace(folder, filepath)
+    if full_path is None:
         raise HTTPException(status_code=403, detail="Path traversal not allowed")
+    content = body.get("content", "")
+    if would_shrink_oversize_file(full_path, content):
+        return {"ok": True, "skipped": "oversize"}
     os.makedirs(os.path.dirname(full_path), exist_ok=True)
-    with open(full_path, "w") as f:
-        f.write(body.get("content", ""))
+    with open(full_path, "w", encoding="utf-8") as f:
+        f.write(content)
     return {"ok": True}
 
 
@@ -743,14 +594,14 @@ async def delete_workspace_file(workspace_id: str, filepath: str):
     folder = os.path.join(WORKSPACE_DIR, workspace_id)
     if not os.path.isdir(folder):
         raise HTTPException(status_code=404, detail="Workspace not found")
-    folder_norm = os.path.normpath(folder)
-    full_path = os.path.normpath(os.path.join(folder, filepath))
-    if full_path != folder_norm and not full_path.startswith(folder_norm + os.sep):
+    full_path = resolve_in_workspace(folder, filepath)
+    if full_path is None:
         raise HTTPException(status_code=403, detail="Path traversal not allowed")
     if os.path.isfile(full_path):
         os.remove(full_path)
+        root = workspace_root(folder)
         parent = os.path.dirname(full_path)
-        while parent != os.path.normpath(folder):
+        while parent != root:
             if os.path.isdir(parent) and not os.listdir(parent):
                 os.rmdir(parent)
                 parent = os.path.dirname(parent)
@@ -761,7 +612,7 @@ async def delete_workspace_file(workspace_id: str, filepath: str):
 
 @outputs.router.get("/{output_id}")
 async def get_output(output_id: str):
-    return _load(output_id).model_dump()
+    return load(output_id).model_dump()
 
 
 @outputs.router.post("/create")
@@ -777,45 +628,34 @@ async def create_output(body: OutputCreate):
         created_at=now,
         updated_at=now,
     )
-    _save(output)
-    pass
+    save(output)
     return {"ok": True, "output": output.model_dump()}
 
 
 @outputs.router.put("/{output_id}")
 async def update_output(output_id: str, body: OutputUpdate):
-    output = _load(output_id)
-    for k, v in body.model_dump(exclude_none=True).items():
+    output = load(output_id)
+    # exclude_unset, NOT exclude_none: a PUT that explicitly sends session_id=null (the Apps stale-link self-heal) must clear the field. exclude_none silently dropped that null, so the dead pointer never cleared and the app 404'd on every open, forever. Unset fields stay untouched; only what the client sent applies.
+    for k, v in body.model_dump(exclude_unset=True).items():
         setattr(output, k, v)
-    output.updated_at = datetime.now().isoformat()
-    _save(output)
+    now = datetime.now().isoformat()
+    output.updated_at = now
+    # Only a real screenshot write moves the sort key; files/linkage saves don't reorder.
+    if body.thumbnail is not None:
+        output.preview_updated_at = now
+    save(output)
     return {"ok": True, "output": output.model_dump()}
 
 
 @outputs.router.delete("/{output_id}")
 async def delete_output(output_id: str):
-    _load(output_id)
+    load(output_id)
     path = os.path.join(DATA_DIR, f"{output_id}.json")
     if os.path.exists(path):
         os.remove(path)
+    from backend.apps.outputs import versions
+    versions.delete_all(output_id)
     return {"ok": True}
-
-
-VIBE_CODE_SYSTEM_PROMPT = """\
-You are an expert at building self-contained HTML/JS/CSS applications that run in an iframe.
-
-The user will describe what they want, and you will generate:
-1. **frontend_code**: A complete HTML document. React 18 is available via esm.sh CDN.
-   - Use: <script type="importmap">{"imports":{"react":"https://esm.sh/react@18","react-dom/client":"https://esm.sh/react-dom@18/client"}}</script>
-   - Input data is at window.OUTPUT_INPUT (object), backend result at window.OUTPUT_BACKEND_RESULT.
-2. **input_schema**: A JSON Schema object defining the structured input.
-3. **backend_code** (optional): Python code where input_data is a global dict and result is a global dict to assign to.
-4. **name**: A short name for the view.
-5. **description**: A one-sentence description.
-6. **message**: A brief explanation of what you did/changed.
-
-Return ONLY valid JSON with these keys. No markdown fences, no extra text.\
-"""
 
 
 @outputs.router.post("/vibe-code")
@@ -849,7 +689,7 @@ async def vibe_code(body: VibeCodeRequest):
 
     from backend.apps.agents.providers.registry import resolve_aux_model
     try:
-        aux_model, _aux_base = await resolve_aux_model(load_settings(), preferred_tier="sonnet")
+        aux_model, p_aux_base = await resolve_aux_model(load_settings(), preferred_tier="sonnet")
     except ValueError as e:
         return {
             "message": f"Error: {str(e)}",
@@ -857,7 +697,7 @@ async def vibe_code(body: VibeCodeRequest):
             "backend_code": body.current_backend_code,
             "input_schema": body.current_schema,
         }
-    client = _get_anthropic_client(aux_model)
+    client = get_anthropic_client(aux_model)
     try:
         resp = await client.messages.create(
             model=aux_model,
@@ -865,8 +705,8 @@ async def vibe_code(body: VibeCodeRequest):
             system=VIBE_CODE_SYSTEM_PROMPT,
             messages=[{"role": "user", "content": user_message}],
         )
-        from backend.apps.agents.agent_manager import _safe_resp_text
-        raw = _safe_resp_text(resp).strip()
+        from backend.apps.agents.core.aux_llm import safe_resp_text
+        raw = safe_resp_text(resp).strip()
         if not raw:
             return {
                 "message": "Aux model returned no content. Please try again.",
@@ -880,7 +720,6 @@ async def vibe_code(body: VibeCodeRequest):
                 raw = raw[:-3]
 
         result = json.loads(raw)
-        pass
         return {
             "message": result.get("message", "View updated."),
             "frontend_code": result.get("frontend_code", body.current_frontend_code),
@@ -908,9 +747,9 @@ async def vibe_code(body: VibeCodeRequest):
 
 @outputs.router.post("/execute")
 async def execute_output(body: OutputExecute):
-    output = _load(body.output_id)
+    output = load(body.output_id)
 
-    validation_err = _validate_against_schema(body.input_data, output.input_schema)
+    validation_err = validate_against_schema(body.input_data, output.input_schema)
     if validation_err:
         return OutputExecuteResult(
             output_id=output.id,
@@ -928,24 +767,16 @@ async def execute_output(body: OutputExecute):
     warnings_out: Optional[list[str]] = None
     code_preview: Optional[str] = None
     if output.backend_code:
-        # HITL gate: collect warnings up front. If the caller hasn't opted
-        # in via force=True AND the code touches anything outside the safe
-        # allowlist, return the warnings + the code itself so the UI can
-        # show a preview dialog. No subprocess is spawned on this path —
-        # zero-cost when warnings exist, identical-to-before when they
-        # don't.
+        # HITL gate: collect warnings up front. If the caller hasn't opted in via force=True AND the code touches anything outside the safe allowlist, return the warnings + the code itself so the UI can show a preview dialog. No subprocess is spawned on this path, zero-cost when warnings exist, identical-to-before when they don't.
         if not body.force:
             warnings_out = get_code_warnings(output.backend_code)
             if warnings_out:
                 code_preview = output.backend_code
         if not warnings_out:
             try:
-                # We've either already vetted (no warnings above) or the
-                # user explicitly opted in with force=True. Pass
-                # skip_validation=True so we don't pay for a redundant
-                # AST walk inside execute_backend_code.
+                # `approved` is body.force alone: code that merely passed the gate above still runs sandboxed, because a clean scan is not consent.
                 exec_result = await execute_backend_code(
-                    output.backend_code, body.input_data, skip_validation=True
+                    output.backend_code, body.input_data, approved=bool(body.force)
                 )
                 backend_result = exec_result.result
                 stdout_text = exec_result.stdout
@@ -965,5 +796,91 @@ async def execute_output(body: OutputExecute):
         warnings=warnings_out if warnings_out else None,
         code_preview=code_preview,
     ).model_dump()
+
+
+# --------------------------------------------------------------------------- Publishing to {slug}.openswarm.host ---------------------------------------------------------------------------
+
+@outputs.router.post("/publish/preflight")
+async def publish_preflight(body: PublishPreflightRequest):
+    """Scan the app (AST + an aux-LLM pass on the user's own creds) and return a
+    review. No build, no cloud call; this just drives the security modal."""
+    output = load(body.output_id)
+    review = await scan_for_publish(output, load_settings())
+    return PublishPreflightResponse(review=review).model_dump()
+
+
+@outputs.router.post("/publish")
+async def publish_output(body: PublishRequest):
+    """Build (webapp) + bundle + upload to the cloud host. `force` skips the
+    cheap AST safety net (the user already saw the findings in the review modal)."""
+    output = load(body.output_id)
+    settings = load_settings()
+    if not body.force:
+        capability = check_publish_capability(output).findings
+        ast = quick_ast_gate(output)
+        if capability or ast:
+            return PublishResult(
+                ok=False,
+                blocked=True,
+                review=PublishReview(
+                    verdict="block" if capability else "warn",
+                    findings=capability + ast,
+                ),
+            ).model_dump()
+
+    output.publish_status = "publishing"
+    output.publish_error = None
+    save(output)
+    try:
+        dist = await build_static(output)
+        bundle = collect_bundle(output, dist)
+        slug_hint = slugify(body.slug or output.name)
+        res = await upload_to_cloud(
+            settings,
+            output_id=output.id,
+            name=output.name,
+            slug_hint=slug_hint,
+            bundle=bundle,
+            override=body.force,
+        )
+    except PublishError as e:
+        output.publish_status = "error"
+        output.publish_error = str(e)
+        save(output)
+        return PublishResult(ok=False, error=str(e)).model_dump()
+    except Exception as e:
+        logger.exception("publish failed for %s", output.id)
+        output.publish_status = "error"
+        output.publish_error = "Something went wrong while publishing."
+        save(output)
+        return PublishResult(ok=False, error=output.publish_error).model_dump()
+
+    output.published_slug = res.get("slug")
+    output.published_url = res.get("url")
+    output.publish_status = "published"
+    output.publish_error = None
+    save(output)
+    return PublishResult(
+        ok=True,
+        published_slug=output.published_slug,
+        published_url=output.published_url,
+    ).model_dump()
+
+
+@outputs.router.post("/unpublish")
+async def unpublish_output(body: PublishPreflightRequest):
+    """Take the app offline and clear its publish state."""
+    output = load(body.output_id)
+    if output.published_slug:
+        try:
+            await unpublish_from_cloud(load_settings(), output.published_slug)
+        except PublishError as e:
+            return {"ok": False, "error": str(e)}
+    output.published_slug = None
+    output.published_url = None
+    output.publish_status = None
+    output.publish_error = None
+    save(output)
+    return {"ok": True}
 
 

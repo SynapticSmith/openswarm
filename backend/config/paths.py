@@ -1,28 +1,26 @@
-"""Centralised path definitions for the OpenSwarm backend.
-
-In dev mode (default) data lives under ``backend/data/``.
-When packaged as a desktop app, Electron sets ``OPENSWARM_PACKAGED=1`` and
-data is stored in a platform-appropriate location
-(``~/Library/Application Support/OpenSwarm/data/`` on macOS).
-"""
+"""Path definitions: dev under backend/data/, packaged under platform app-support."""
 
 import os
 import sys
 
-_BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+P_BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-_is_packaged = os.environ.get("OPENSWARM_PACKAGED") == "1"
+p_is_packaged = os.environ.get("OPENSWARM_PACKAGED") == "1"
+p_data_root_override = os.environ.get("OPENSWARM_DATA_ROOT", "").strip()
 
-if _is_packaged:
+if p_data_root_override:
+    # A container has no home to speak of, so the runner points this straight at its mounted volume.
+    DATA_ROOT = os.path.abspath(p_data_root_override)
+elif p_is_packaged:
     if sys.platform == "darwin":
-        _app_support = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "OpenSwarm")
+        p_app_support = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "OpenSwarm")
     elif sys.platform == "win32":
-        _app_support = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "OpenSwarm")
+        p_app_support = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "OpenSwarm")
     else:
-        _app_support = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.join(os.path.expanduser("~"), ".local", "share")), "OpenSwarm")
-    DATA_ROOT = os.path.join(_app_support, "data")
+        p_app_support = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.join(os.path.expanduser("~"), ".local", "share")), "OpenSwarm")
+    DATA_ROOT = os.path.join(p_app_support, "data")
 else:
-    DATA_ROOT = os.path.join(_BACKEND_DIR, "data")
+    DATA_ROOT = os.path.join(P_BACKEND_DIR, "data")
 
 SESSIONS_DIR = os.path.join(DATA_ROOT, "sessions")
 TOOLS_DIR = os.path.join(DATA_ROOT, "tools")
@@ -31,16 +29,13 @@ MODES_DIR = os.path.join(DATA_ROOT, "modes")
 DASHBOARDS_DIR = os.path.join(DATA_ROOT, "dashboards")
 OUTPUTS_DIR = os.path.join(DATA_ROOT, "outputs")
 OUTPUTS_WORKSPACE_DIR = os.path.join(DATA_ROOT, "outputs_workspace")
+OUTPUTS_VERSIONS_DIR = os.path.join(DATA_ROOT, "outputs_versions")
 SKILLS_WORKSPACE_DIR = os.path.join(DATA_ROOT, "skills_workspace")
 DASHBOARD_LAYOUT_DIR = os.path.join(DATA_ROOT, "dashboard_layout")
 BUILTIN_PERMISSIONS_PATH = os.path.join(DATA_ROOT, "builtin_permissions.json")
 TRUSTED_SENSITIVE_PATHS_PATH = os.path.join(DATA_ROOT, "trusted_sensitive_paths.json")
 
-# Per-install auth token for the localhost WS + HTTP API. Regenerated
-# every backend start. Only code running as the current OS user (Electron
-# main process, our Python MCP subprocesses, the Claude Code CLI we
-# spawn) can read this file. Webpages loaded in any browser on the
-# machine cannot — which is the whole point. See auth.py.
+# Per-install auth token for the localhost API; see auth.py.
 AUTH_TOKEN_FILE = os.path.join(DATA_ROOT, "auth.token")
 
-BACKEND_DIR = _BACKEND_DIR
+BACKEND_DIR = P_BACKEND_DIR

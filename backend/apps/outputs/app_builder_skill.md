@@ -56,6 +56,13 @@ fast.
 3. Leave `frontend/package.json`, `frontend/vite.config.ts`, `run.sh`,
    `.env`, `meta.json` alone — vite still needs them.
 4. Don't run `bash backend_init.sh` — lightweight mode has no backend.
+5. Agent control still works without the template: `window.OPENSWARM_APP` is
+   injected by the app shell, so even here you can make the app agent-operable
+   by calling `window.OPENSWARM_APP.register({ rules, controls, getState,
+   invoke })` from your inline `<script>` (see the bridge section below). This is
+   optional, the agent can also play any app via native keyboard/mouse, but for
+   a game/canvas a registered `getState` (e.g. score, alive) makes it far more
+   reliable. Don't wire up the bridge object yourself; it already exists.
 
 The rest of this document covers **workspace mode**. If you picked
 lightweight, only the "Debugging" section (frontend console logs in the
@@ -76,6 +83,7 @@ workspace/
 │                          #   when you change either)
 ├── run.sh                 # OpenSwarm's runtime spawns this; you don't
 ├── backend_init.sh        # Run this when you need a backend (see below)
+├── restart.sh             # Run this to restart the app runtime (see below)
 ├── SKILL.md               # This document
 └── frontend/
     ├── package.json       # React 18, MUI v7, Redux Toolkit, Framer
@@ -198,6 +206,11 @@ import Typography from '@mui/material/Typography';
 import { Button, Box, Stack, Typography } from '@mui/material';
 ```
 
+**This template is MUI v7.** For layout use `import Grid from '@mui/material/Grid'` (the v7 Grid takes
+`size={{ xs: 12, md: 6 }}`). Do NOT import `@mui/material/Grid2` or `@mui/material/Unstable_Grid2` —
+those are v5/v6 paths and DO NOT EXIST here, they crash the build with "Failed to resolve import". When
+unsure a component or path exists, prefer plain `Box` with fl*/grid `sx` instead of guessing a package path.
+
 Same rule for icons — even more important there because
 `@mui/icons-material` re-exports thousands of SVG components:
 
@@ -251,9 +264,8 @@ bash backend_init.sh
 
 This script COPIES the canonical backend scaffold (FastAPI + SubApp pattern
 + swarm-debug pre-installed) into your workspace, allocates a free port,
-and flips `BACKEND_PORT` in both `.env` and `.env.example`. Then **hard-
-reload the preview** (right-click the reload button) so the runtime
-restarts and brings the backend up.
+and flips `BACKEND_PORT` in both `.env` and `.env.example`. Then run
+**`bash restart.sh`** so the runtime restarts and brings the backend up.
 
 **You MUST NOT roll your own backend.** Do not:
 - Hand-write a `backend/main.py` from scratch.
@@ -261,6 +273,22 @@ restarts and brings the backend up.
   the script gives you.
 - Install your own venv or `pip install` manually.
 - Edit `backend/run.sh` or the SubApp framework.
+
+**Persist anything the user comes back to. Your process is disposable.**
+OpenSwarm freezes this app's process when its card closes and fully kills
+it after ~15 minutes idle, on quit, and on crash. A module-level list or
+dict is therefore data loss on a timer. The scaffold ships a durable
+store; use it (or your own files under `backend/data/`):
+
+```python
+from backend.apps.store.store import load_store, save_store
+
+data = load_store()              # {} on first run, never raises
+data["items"] = [*data.get("items", []), new_item]
+save_store(data)                 # atomic write; a kill mid-write keeps the old data
+```
+
+Holding state only in memory is a bug, not a style choice.
 
 Adding a new endpoint is just adding a new SubApp:
 
@@ -325,10 +353,147 @@ export const JOBS_LIST = '/api/jobs/list';
 
 ---
 
+## The host SDK — the user's models, workflows, and agents
+
+The workspace ships pre-wired helpers for calling the OpenSwarm HOST from inside the app:
+LLM completions through the user's own subscription (any provider, model selectable),
+listing + firing the user's workflows and reading run results, and spawning real agent
+cards on the canvas (optionally positioned). **Read `SDK.md` at the workspace root before
+building any feature that needs intelligence, automation, or agents** — the helpers are:
+
+- Frontend: `import { llm, listWorkflows, runWorkflow, spawnAgent, listTools, callTool } from '@/openswarmHost'`
+- Backend: `from backend.apps.openswarm_host.openswarm_host import llm, run_workflow, spawn_agent, list_tools, call_tool`
+
+The user's connected tools (Gmail, Calendar, custom MCP connectors) are callable too, behind a
+PER-APP grant: the first `callTool('<serverId>:<ToolName>', args)` pops an approval card and
+blocks on the user's answer; a deny is a 403 and means no, never retry it in a loop. Design tool
+features to degrade cleanly when the connector is absent or the user declines.
+
+Auth is automatic (host-injected token); never hand-roll fetches against host routes. The SDK
+works in preview and installed apps; for features that must survive PUBLISHING to the public
+web, use `window.OUTPUT_LLM` / `window.OUTPUT_COMPUTE` below instead.
+
+The workspace also vendors the full tool-ui widget set at `src/toolui/` (data-table, chart,
+code-block, code-diff, terminal, geo-map, media, social-post cards, and 15 more): reach for
+`import { DataTable } from '@toolui/components/data-table'` before hand-building any table,
+chart, or code view. The catalog + usage patterns are in `SDK.md`.
+
+## Publishable AI + compute — `window.OUTPUT_LLM` / `window.OUTPUT_COMPUTE`
+
+The FastAPI backend above runs in preview but is **not hosted when an app is
+published** to the web. For features that should keep working on a published
+`{slug}.openswarm.host` link, use these two runtime calls instead of a backend.
+They run on the published site (same-origin, no credentials). In the App Builder
+**preview** they throw a clear "available once published" error, preview can't run
+them without embedding a credential into your app, so test these by publishing.
+
+**AI (Claude):** call `window.OUTPUT_LLM` with an Anthropic-style messages body.
+The model is chosen for you (a cheap default), so don't pass one.
+
+```ts
+const res = await window.OUTPUT_LLM({
+  messages: [{ role: 'user', content: prompt }],
+  max_tokens: 512,
+});
+const data = await res.json();
+const text = data.content[0].text;
+```
+
+**Data-shaping compute:** put pure Python (json/math/csv/datetime only — no
+network, no files) in a top-level `backend.py` that reads `input_data` and assigns
+`result`, then call `window.OUTPUT_COMPUTE(input)`:
+
+```python
+# backend.py
+result = {"total": sum(input_data["nums"])}
+```
+```ts
+const out = await window.OUTPUT_COMPUTE({ nums: [1, 2, 3] }); // -> { total: 6 }
+```
+
+Rule of thumb: if the app should be publishable, reach for `OUTPUT_LLM` /
+`OUTPUT_COMPUTE` first; only use the FastAPI backend for preview-only tools or
+things those two can't do (it won't be there once published).
+
+---
+
+## Make the app agent-operable: the `OPENSWARM_APP` bridge
+
+An agent can drive this app on the user's behalf (e.g. "graph y=x^2 on my
+Desmos app"). It does NOT do that by clicking pixels or scraping the DOM (slow,
+and an app's DOM is often a bare `<canvas>`). Instead it reads and acts through
+`window.OPENSWARM_APP`, a bridge the template already ships for you
+(`src/agentBridge.ts`, installed before your app mounts).
+
+**You do not wire up the bridge; you `register()` into it.** Call
+`window.OPENSWARM_APP.register({ rules, controls, getState, invoke })` once your
+app's core object exists (e.g. in a mount `useEffect`). This is REQUIRED for
+every app: the runtime verifies it and the agent's first action fails loudly
+with `BRIDGE MISSING` if you forget. Pass:
+
+- `rules` (string) - what the app is and its objective, in plain prose. This is
+  what the agent reads to understand the app (e.g. "Flappy Bird. Keep the bird
+  airborne through the pipe gaps; the game ends on a collision.").
+- `controls` - an array of `{ name, args?, description?, keys? }`, OR a function
+  returning that array when controls are dynamic. `keys` is an optional
+  human-style hint (e.g. `"Space = flap"`). Return only what's available now.
+- `getState()` - a **small** JSON snapshot used to verify an action landed. Keep
+  it compact; this is the latency budget.
+- `invoke(name, args)` - perform the named action and return a result (or throw
+  a string the agent will read).
+
+Keep `args` shapes simple (strings, numbers, booleans, small objects). The agent
+only ever calls actions that `controls` listed; it never edits your code. When
+dynamic controls change, call `window.OPENSWARM_APP.refresh()` so the agent
+knows to re-read them (it bumps the `__rev` the agent watches).
+
+```tsx
+// `calc` here is the app's own API (Desmos example); use whatever yours exposes.
+function registerAgentBridge(calc: any) {
+  window.OPENSWARM_APP!.register({
+    rules: 'A graphing calculator. Plot and remove expressions like y=x^2 or y=sin(x).',
+    controls() {
+      const controls = [
+        { name: 'addExpr', args: { latex: 'string' }, description: 'Add a graph expression, e.g. y=x^2' },
+        { name: 'clear', description: 'Remove all expressions' },
+      ];
+      // Dynamic: only offer removeExpr when something is on the graph.
+      if (calc.getExpressions().length > 0) {
+        controls.push({ name: 'removeExpr', args: { id: 'string' }, description: 'Remove one expression by id' });
+      }
+      return controls;
+    },
+    getState() {
+      return { expressions: calc.getExpressions().map((e: any) => ({ id: e.id, latex: e.latex })) };
+    },
+    invoke(name: string, args: any = {}) {
+      if (name === 'addExpr') { const id = String(Date.now()); calc.setExpression({ id, latex: args.latex }); window.OPENSWARM_APP!.refresh(); return { id }; }
+      if (name === 'removeExpr') { calc.removeExpression({ id: args.id }); window.OPENSWARM_APP!.refresh(); return { ok: true }; }
+      if (name === 'clear') { calc.setBlank(); window.OPENSWARM_APP!.refresh(); return { ok: true }; }
+      throw `Unknown action: ${name}`;
+    },
+  });
+}
+```
+
+### Real-time games need a high-level action, not per-frame controls
+
+An agent acts in discrete tool calls separated by network + model latency
+(hundreds of ms to seconds). It physically CANNOT hit frame-timing, so exposing
+only `invoke('flap')` makes a reflex game like Flappy Bird understandable but
+unwinnable: by the time the agent decides to flap, the bird has already fallen.
+For anything real-time, expose a **high-level action** the app executes on its
+own tick loop, e.g. `invoke('autopilot', { on: true })` that runs the optimal
+input internally, or `invoke('setDifficulty', ...)`. Let the agent set intent;
+let the app handle the milliseconds. Non-real-time apps (tools, forms, a
+Spotify-style player) don't need this: their actions are already at agent cadence.
+
+---
+
 ## Debugging — use `swarm_debug`, not `print()`
 
 The backend has `swarm_debug` pre-installed. It's a colored frame-aware
-logger that lands in the App Builder's **Terminal** tab under `[BACKEND]`.
+logger that lands in the app card's **Terminal** view under `[BACKEND]`.
 
 ```python
 from swarm_debug import debug
@@ -343,9 +508,17 @@ reference. `print()` works too but lacks the variable-name inference and
 colorization.
 
 Frontend `console.log/warn/error` calls land in the Terminal pane under
-`[FRONTEND]` via the App Builder's webview-preload bridge. Same chronological
+`[FRONTEND]` via the app card's webview-preload bridge. Same chronological
 stream as `[BACKEND]` lines, so you can correlate cause and effect across
 the two halves of your stack.
+
+**Read the terminal yourself: `.openswarm/terminal.log`** at the workspace
+root is a live tee of everything the Terminal pane shows — `[BACKEND]` /
+`[BACKEND:stderr]` stdout+stderr, `[RUNTIME]` events, and `[FRONTEND]` /
+`[FRONTEND:warn]` / `[FRONTEND:error]` console lines from the running app.
+It resets on every app (re)start. When something misbehaves, don't guess —
+`tail -100 .openswarm/terminal.log` (or grep it for `error`) and look at
+what actually happened.
 
 ---
 
@@ -383,8 +556,9 @@ Common deps already in the template:
 ## Workflow tips
 
 - **Edits are auto-saved**. As soon as you write a file via the Edit/Write tool, it's on disk. Vite HMR re-renders the preview within ~100ms.
-- **Hard Reload (right-click the reload button)** restarts the runtime — useful after you `bash backend_init.sh` or change `.env` values.
-- **`meta.json`** at workspace root is shown in the OpenSwarm Apps page UI. Update its `name` and `description` when the app's purpose changes.
+- **`bash restart.sh` restarts the app runtime yourself** — backend + vite, no user action needed. Use it after `bash backend_init.sh`, after editing `.env`, or whenever backend code must reload (uvicorn runs WITHOUT --reload, so backend edits do NOT hot-apply). Never ask the user to restart for you, and never try to kill/rerun run.sh — the harness owns the process. If `restart.sh` is missing (older app), `mkdir -p .openswarm && touch .openswarm/restart-requested` does the same thing.
+- After a restart, wait a few seconds and check `.openswarm/terminal.log` to confirm the boot looked clean.
+- **`meta.json`** at workspace root drives the app's name + description in the OpenSwarm sidebar and on the app's live card on the dashboard. Write it FIRST when starting a new app (see step 1 of the Quick start checklist), and revise it any time the app's purpose shifts.
 
 ---
 
@@ -395,8 +569,8 @@ runtime errors as a visible red error card AND mirrors the error into
 the Terminal pane as a `[FRONTEND]` line tagged `[openswarm:app-error]`.
 After substantial edits — especially anything that touches imports,
 hooks, or React state — **always check the most recent `[FRONTEND]`
-lines in your Terminal output before saying "done"**. If you see one,
-fix it before claiming the app is ready.
+lines before saying "done"** (`tail -50 .openswarm/terminal.log`).
+If you see one, fix it before claiming the app is ready.
 
 The three most common ways agent edits crash a React preview:
 
@@ -424,10 +598,9 @@ The three most common ways agent edits crash a React preview:
    rm -rf frontend/node_modules && rm -rf frontend/.vite-cache
    ```
 
-   Then trigger Hard Reload on the preview (right-click the reload
-   button in the toolbar). The workspace's `frontend/node_modules`
+   Then run `bash restart.sh`. The workspace's `frontend/node_modules`
    will re-symlink to the shared warm cache on next vite boot — only
-   ONE React copy exists across all App Builder apps, so the
+   ONE React copy exists across all OpenSwarm apps, so the
    duplicate is gone. The `.vite-cache` wipe is important because
    vite caches pre-bundled deps including the duplicate React.
 
@@ -459,14 +632,22 @@ not.
 
 When making a new app from scratch:
 
-1. **REPLACE** `frontend/src/pages/index.tsx` FIRST. The starter ships with a
+1. **WRITE `meta.json` FIRST**, before any other tool call. Put a 1-3 word product
+   name (Title Case) in `name` and a one-sentence description in `description`.
+   The sidebar and the app's dashboard card show this name to the user; until
+   you write it, both surfaces sit at "Untitled App". Don't wait until the end of
+   the turn to fill it in, pick a name from the user's prompt and ship it now.
+   Example: prompt "make doodle jump" → `{"name": "Doodle Jumper", "description":
+   "Endless platform-hopper inspired by Doodle Jump."}`. You can revise it later
+   if the app's purpose shifts.
+2. **REPLACE** `frontend/src/pages/index.tsx`. The starter ships with a
    "Brewing your app" placeholder — this is intentional, it's what the user
    sees between React mounting and your first edit landing, and it must
    disappear the moment your real home page is ready. Rewrite the whole
    file with your app's actual `<Home>` component. (There's also an even
    earlier inline splash in `index.html` that paints before any JS bundle
    loads — leave that alone; React's first commit clears it automatically.)
-2. **Sidebar / shell is OPT-IN.** `Main.tsx` no longer wraps pages in
+3. **Sidebar / shell is OPT-IN.** `Main.tsx` no longer wraps pages in
    `<AppShell>`. If your app needs a sidebar (SaaS-style dashboards,
    multi-page apps), import `AppShell` from
    `@/app/components/Layout/AppShell` and wrap your page in it yourself:
@@ -479,9 +660,13 @@ When making a new app from scratch:
    Most apps DON'T want a sidebar (games, canvases, single-screen tools,
    previewers, full-bleed visualizations) — just render your content directly
    and the page will be full-bleed. Don't add a shell out of habit.
-3. Add additional pages under `frontend/src/pages/`.
-4. If using a sidebar, update its nav entries in
+4. Add additional pages under `frontend/src/pages/`.
+5. If using a sidebar, update its nav entries in
    `frontend/src/app/components/Layout/Sidebar.tsx`.
-5. Style with `useClaudeTokens()` and MUI's `sx`.
-6. If you need a backend: `bash backend_init.sh`, then add a SubApp under `backend/apps/<name>/`.
-7. Update `meta.json` with the app's name + description.
+6. Style with `useClaudeTokens()` and MUI's `sx`. **The moment you type
+   `useClaudeTokens()` in a file, add its import to that SAME file:**
+   `import { useClaudeTokens } from '@/shared/styles/ThemeContext';` — you are
+   rewriting `pages/index.tsx` from scratch (step 2), so the import the starter
+   had is GONE. A missing import here is the #1 way a rewritten page throws
+   "useClaudeTokens is not defined" and the whole app fails to boot.
+7. If you need a backend: `bash backend_init.sh`, then add a SubApp under `backend/apps/<name>/`.

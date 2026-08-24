@@ -32,6 +32,15 @@ module.exports = (env, argv) => {
           }
         },
         {
+          // Vendored tool-ui styles: Tailwind v4 utilities compiled through PostCSS, scoped under .tool-ui-scope.
+          test: /\.css$/,
+          use: [
+            'style-loader',
+            { loader: 'css-loader', options: { importLoaders: 1 } },
+            { loader: 'postcss-loader', options: { postcssOptions: { plugins: ['@tailwindcss/postcss'] } } },
+          ],
+        },
+        {
           test: /\.module\.(scss|sass)$/,
           use: [
             'style-loader',
@@ -53,7 +62,8 @@ module.exports = (env, argv) => {
     resolve: {
       extensions: ['.js', '.jsx', '.ts', '.tsx'],
       alias: {
-        '@': path.resolve(__dirname, 'src')
+        '@': path.resolve(__dirname, 'src'),
+        '@toolui': path.resolve(__dirname, 'src/toolui')
       }
     },
 
@@ -79,13 +89,14 @@ module.exports = (env, argv) => {
     devServer: {
       static: { directory: path.join(__dirname, 'public') },
       compress: true,
-      port: 3000,
+      // Dev only: OPENSWARM_DEV_PORT / OPENSWARM_PORT let a second worktree run its own stack without colliding on 3000/8324 (electron reads the same var names).
+      port: Number(process.env.OPENSWARM_DEV_PORT) || 3000,
       hot: true,
       open: false,
       historyApiFallback: true,
       proxy: {
         '/api': {
-          target: 'http://localhost:8324',
+          target: `http://localhost:${process.env.OPENSWARM_PORT || 8324}`,
           changeOrigin: true,
         },
       },

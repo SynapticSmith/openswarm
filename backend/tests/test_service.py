@@ -23,8 +23,8 @@ from unittest.mock import patch
 
 import pytest
 
-_tmpdir = tempfile.mkdtemp()
-os.environ.setdefault("OPENSWARM_DATA_DIR", _tmpdir)
+p_tmpdir = tempfile.mkdtemp()
+os.environ.setdefault("OPENSWARM_DATA_DIR", p_tmpdir)
 
 
 @pytest.fixture(autouse=True)
@@ -34,7 +34,7 @@ def patch_settings(tmp_path):
         "installation_id": "test-install-abc",
         "analytics_opt_in": True,
     }))
-    import backend.apps.settings.settings as settings_mod
+    import backend.apps.settings.store as settings_mod
     old = settings_mod.SETTINGS_FILE
     settings_mod.SETTINGS_FILE = str(sf)
     yield
@@ -44,11 +44,11 @@ def patch_settings(tmp_path):
 @pytest.fixture(autouse=True)
 def fresh_client(tmp_path):
     import backend.apps.service.client as client
-    client._install_id = None
-    client._user_id = None
-    client._test_sink = None
+    client.install_id = None
+    client.p_user_id = None
+    client.test_sink = None
     spool = tmp_path / "spool.db"
-    with patch.object(client, "_spool_path", lambda: str(spool)):
+    with patch.object(client, "spool_path", lambda: str(spool)):
         yield
 
 
@@ -158,7 +158,7 @@ def test_opt_out_blocks_sync(sink, tmp_path):
         "installation_id": "test-install-abc",
         "analytics_opt_in": False,
     }))
-    import backend.apps.settings.settings as settings_mod
+    import backend.apps.settings.store as settings_mod
     settings_mod.SETTINGS_FILE = str(sf)
     from backend.apps.service.client import sync
     sync({"x": 1})
@@ -173,7 +173,7 @@ def test_standard_mode_allows_sync(sink):
 
 
 def test_settings_load_failure_defaults_to_enabled(sink):
-    import backend.apps.settings.settings as settings_mod
+    import backend.apps.settings.store as settings_mod
     settings_mod.SETTINGS_FILE = "/nonexistent/path/settings.json"
     from backend.apps.service.client import sync
     sync({})
@@ -257,7 +257,7 @@ def test_buffer_missing_file(tmp_path):
 def test_buffer_corrupt_row_dropped(tmp_path):
     from backend.apps.service import buffer
     spool = str(tmp_path / "s.db")
-    with buffer._conn(spool) as c:
+    with buffer.conn(spool) as c:
         c.execute(
             "INSERT INTO spool (kind, payload, created_at) VALUES (?, ?, ?)",
             ("s:/x", "{not json", time.time()),
@@ -288,10 +288,10 @@ async def test_drain_spool_empty():
 def test_install_id_persisted(sink, tmp_path):
     sf = tmp_path / "fresh.json"
     sf.write_text(json.dumps({"analytics_opt_in": True}))
-    import backend.apps.settings.settings as settings_mod
+    import backend.apps.settings.store as settings_mod
     settings_mod.SETTINGS_FILE = str(sf)
     import backend.apps.service.client as client
-    client._install_id = None
+    client.install_id = None
     from backend.apps.service.client import sync
     sync({})
     _, body = sink[0]
@@ -347,7 +347,7 @@ async def test_endpoint_spool_count(tmp_path):
     from backend.apps.service import client as svc, buffer
     from backend.apps.service.service import spool_count
     spool = str(tmp_path / "spool.db")
-    with patch.object(svc, "_spool_path", lambda: spool):
+    with patch.object(svc, "spool_path", lambda: spool):
         buffer.enqueue(spool, "s:/x", {}, now=time.time())
         result = await spool_count()
         assert result == {"pending": 1}

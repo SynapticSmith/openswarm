@@ -26,6 +26,22 @@ elif [[ "${1:-}" == "--sign" ]]; then
     SIGN_MODE=true
 fi
 
+# Arch targets for this run. Publish always builds both DMGs; otherwise
+# OSW_BUILD_ARCH (arm64|x64|both) overrides, defaulting to the host. Node,
+# python-env, and the electron-builder flags below all derive from this ONE
+# list, so a staged-arch vs packed-arch mismatch can't happen (the class of
+# bug that shipped arm64 python inside the x64 DMG).
+if $PUBLISH_MODE; then
+    BUILD_ARCHS=(arm64 x64)
+else
+    case "${OSW_BUILD_ARCH:-host}" in
+        both)  BUILD_ARCHS=(arm64 x64) ;;
+        x64)   BUILD_ARCHS=(x64) ;;
+        arm64) BUILD_ARCHS=(arm64) ;;
+        *)     if [[ "$(uname -m)" == "x86_64" ]]; then BUILD_ARCHS=(x64); else BUILD_ARCHS=(arm64); fi ;;
+    esac
+fi
+
 # Defensive: detach any leftover OpenSwarm DMG volumes from prior failed builds.
 # hdiutil's "Resource busy" / volume-name-collision errors almost always trace
 # back to a stale mount in /Volumes (e.g. after a build crash or a still-open
@@ -66,6 +82,11 @@ if $SIGN_MODE; then
         echo "See script header for details."
         exit 1
     fi
+    # A signed build is a build users actually run, so its Widevine VMP signature
+    # is mandatory: the afterPack hook hard-fails on a missing/failed signature
+    # instead of shipping a DMG whose Spotify/Netflix audio is silently dead.
+    # Respect an explicit outer VMP_REQUIRE_SIGN=0: a cred-less local cut may consciously ship DRM-limited (CI always has EVS secrets, so releases from CI keep the hard gate).
+    export VMP_REQUIRE_SIGN=${VMP_REQUIRE_SIGN:-1}
 fi
 
 # Step 0: Ensure bundled uv + uvx binaries exist.
@@ -81,11 +102,28 @@ mkdir -p "$UV_BIN_DIR"
 NEED_UV=false
 [[ ! -f "$UV_BIN_DIR/uv"  ]] && NEED_UV=true
 [[ ! -f "$UV_BIN_DIR/uvx" ]] && NEED_UV=true
+# A dev flow can leave a THIN host-arch uv here and the per-arch slice then dies 20 minutes in;
+# present is not enough, it must be universal.
+if ! $NEED_UV && [[ "$(uname)" == "Darwin" ]]; then
+    for B in uv uvx; do
+        ARCHS=$(lipo -archs "$UV_BIN_DIR/$B" 2>/dev/null || echo "")
+        if [[ "$ARCHS" != *arm64* || "$ARCHS" != *x86_64* ]]; then
+            echo "[0] $B is not universal (archs: ${ARCHS:-unreadable}), re-downloading."
+            NEED_UV=true
+        fi
+    done
+fi
 if $NEED_UV; then
-    echo "[0] Downloading uv + uvx binaries (universal arm64+x64)..."
+    # Pinned uv version. "latest" used to mean a fresh uv could appear in any
+    # build with zero warning, breaking reproducibility (pillar 3). Override
+    # with UV_VERSION when deliberately bumping; keep Windows
+    # (build-app-win.ps1) in lockstep. 0.11.16 is what "latest" resolved to
+    # when this was pinned.
+    UV_VERSION="${UV_VERSION:-0.11.16}"
+    echo "[0] Downloading uv + uvx $UV_VERSION binaries (universal arm64+x64)..."
     TMPDIR_UV=$(mktemp -d)
-    curl -sL "https://github.com/astral-sh/uv/releases/latest/download/uv-aarch64-apple-darwin.tar.gz" | tar xz -C "$TMPDIR_UV"
-    curl -sL "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-apple-darwin.tar.gz"  | tar xz -C "$TMPDIR_UV"
+    curl -sL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-aarch64-apple-darwin.tar.gz" | tar xz -C "$TMPDIR_UV"
+    curl -sL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-apple-darwin.tar.gz"  | tar xz -C "$TMPDIR_UV"
     lipo -create "$TMPDIR_UV/uv-aarch64-apple-darwin/uv"  "$TMPDIR_UV/uv-x86_64-apple-darwin/uv"  -output "$UV_BIN_DIR/uv"
     lipo -create "$TMPDIR_UV/uv-aarch64-apple-darwin/uvx" "$TMPDIR_UV/uv-x86_64-apple-darwin/uvx" -output "$UV_BIN_DIR/uvx"
     chmod +x "$UV_BIN_DIR/uv" "$UV_BIN_DIR/uvx"
@@ -214,6 +252,32 @@ build_mcp_bundle_dir() {
 }
 
 build_mcp_bundle_single 'reddit-mcp-buddy'             'reddit-mcp-buddy/dist/index.js'             'reddit-mcp-buddy.js'
+# YouTube gets its own build: upstream imports the 526-API googleapis monolith (plus a mongodb
+# driver rider) for exactly ONE surface, google.youtube. Aliasing googleapis to a single-API shim
+# shrinks the bundle 32.6M -> 3.7M, MCP-handshake-verified identical (same serverInfo, same 8 tools).
+build_youtube_mcp_bundle() {
+    local out_file="$MCP_BUNDLE_DIR/kirbah-mcp-youtube.js"
+    if [[ -f "$out_file" && -z "${OPENSWARM_REBUILD_BUNDLES:-}" ]]; then
+        echo "[0b] @kirbah/mcp-youtube bundle already present (set OPENSWARM_REBUILD_BUNDLES=1 to force rebuild)."
+        return
+    fi
+    echo "[0b] Bundling @kirbah/mcp-youtube (googleapis -> @googleapis/youtube shim) ..."
+    local tmp_dir; tmp_dir=$(mktemp -d)
+    (
+        cd "$tmp_dir"
+        npm install '@kirbah/mcp-youtube' '@googleapis/youtube' --silent 2>/dev/null
+        printf '%s\n' 'const { youtube } = require("@googleapis/youtube");' 'module.exports = { google: { youtube } };' > googleapis-shim.js
+        local banner='const __OPENSWARM_IMPORT_META_URL__ = require("url").pathToFileURL(__filename).href;'
+        npx esbuild 'node_modules/@kirbah/mcp-youtube/dist/index.js' --bundle --platform=node --format=cjs --target=node22 --legal-comments=none \
+            --define:import.meta.url=__OPENSWARM_IMPORT_META_URL__ \
+            "--banner:js=$banner" \
+            --alias:googleapis=./googleapis-shim.js \
+            --outfile="$out_file"
+    )
+    rm -rf "$tmp_dir"
+    echo "@kirbah/mcp-youtube bundled ($(du -h "$out_file" | cut -f1))."
+}
+build_youtube_mcp_bundle
 build_mcp_bundle_dir    '@notionhq/notion-mcp-server'  '@notionhq/notion-mcp-server/bin/cli.mjs' \
                         'notionhq-notion-mcp-server' \
                         '@notionhq/notion-mcp-server/scripts/notion-openapi.json=scripts/notion-openapi.json' \
@@ -240,7 +304,10 @@ echo ""
 # Step 1: Build frontend
 echo "[1/4] Building frontend..."
 cd "$PROJECT_ROOT/frontend"
-npm install
+# npm ci (not install): installs exactly what package-lock.json pins, never
+# silently mutates the lock, and fails loudly on any drift. Reproducible builds
+# (pillar 3) depend on the lock being boss.
+npm ci
 npm run build
 
 if [[ ! -f "$PROJECT_ROOT/frontend/dist/index.html" ]]; then
@@ -248,17 +315,6 @@ if [[ ! -f "$PROJECT_ROOT/frontend/dist/index.html" ]]; then
     exit 1
 fi
 echo "Frontend build complete."
-echo ""
-
-# Step 2: Build Python environment
-echo "[2/4] Building Python environment..."
-bash "$SCRIPT_DIR/build-python-env.sh"
-
-if [[ ! -d "$PROJECT_ROOT/electron/python-env" ]]; then
-    echo "ERROR: Python environment not found at electron/python-env/"
-    exit 1
-fi
-echo "Python environment ready."
 echo ""
 
 # Step 3: Fetch Router from npm
@@ -276,6 +332,19 @@ if [[ ! -f "$STAGING_DIR/router/server.js" ]]; then
     exit 1
 fi
 echo "Router staged."
+echo ""
+
+# Step 3a: Bundled Python env, one per target arch (must run AFTER the
+# build-staging reset above or the freshly staged envs get wiped).
+echo "[3a] Building bundled Python env(s): ${BUILD_ARCHS[*]}"
+for A in "${BUILD_ARCHS[@]}"; do
+    bash "$SCRIPT_DIR/build-python-env.sh" "$A"
+    if [[ ! -f "$STAGING_DIR/python-env/$A/bin/python3.13" ]]; then
+        echo "ERROR: python-env ($A) missing at $STAGING_DIR/python-env/$A"
+        exit 1
+    fi
+done
+echo "Python environment(s) ready."
 echo ""
 
 # Step 3b: Bundle a real Node.js binary so 9Router and MCP servers don't
@@ -320,30 +389,26 @@ download_node_for_arch() {
     local tmp; tmp=$(mktemp -d)
     curl -fsSL --progress-bar -o "$tmp/node.tar.gz" "$url"
     tar xzf "$tmp/node.tar.gz" -C "$tmp"
-    # Ship just the `node` binary. We don't need npm/npx/corepack at runtime —
-    # all router + MCP code is pre-bundled. ~50 MB per arch -> ~25 MB after
-    # gzip/dmg compression.
     cp "$tmp/node-${NODE_VERSION}-darwin-${arch}/bin/node" "$out_dir/bin/node"
     chmod +x "$out_dir/bin/node"
+    # Bundle npm too so packaged apps with custom deps can `npm install` them (the bare node can't).
+    mkdir -p "$out_dir/lib/node_modules"
+    cp -R "$tmp/node-${NODE_VERSION}-darwin-${arch}/lib/node_modules/npm" "$out_dir/lib/node_modules/npm"
+    # An explicit wrapper, not the dist's bin/npm symlink (packaging may not preserve symlinks): always runs our bundled node + npm-cli.js, no PATH/system-node reliance. run.sh picks it up as $NODE_DIR/npm.
+    cat > "$out_dir/bin/npm" <<'NPMSH'
+#!/bin/sh
+here="$(cd "$(dirname "$0")" && pwd)"
+exec "$here/node" "$here/../lib/node_modules/npm/bin/npm-cli.js" "$@"
+NPMSH
+    chmod +x "$out_dir/bin/npm"
     rm -rf "$tmp"
     echo "[3b] Node $NODE_VERSION ($arch) staged ($(du -h "$out_dir/bin/node" | cut -f1))"
 }
 
-# Publish mode builds both DMGs from one invocation, so always stage both.
-# Single-arch local/sign builds only need the host arch.
-if $PUBLISH_MODE; then
-    download_node_for_arch arm64
-    download_node_for_arch x64
-else
-    HOST_ARCH=$(uname -m)
-    if [[ "$HOST_ARCH" == "arm64" ]]; then
-        download_node_for_arch arm64
-    elif [[ "$HOST_ARCH" == "x86_64" ]]; then
-        download_node_for_arch x64
-    else
-        echo "WARNING: unknown host arch $HOST_ARCH — skipping node bundle (will fall back to ELECTRON_RUN_AS_NODE)"
-    fi
-fi
+# Stage node for every arch this run packs (BUILD_ARCHS decides, top of file).
+for A in "${BUILD_ARCHS[@]}"; do
+    download_node_for_arch "$A"
+done
 echo ""
 
 # Step 3c: Pre-build the webapp-template node_modules archive so first-app
@@ -392,28 +457,14 @@ rsync -a \
 # would strip it. The top-level backend/.env is still excluded (it's
 # (re)generated at the production .env step below).
 
-# Production .env: OAuth helper base URL + Google client_id and client_secret.
-# v1.0.29 moved the *OAuth flow* (auth-code exchange + refresh) to the Fly
-# cloud-proxy, so the OAuth flow itself no longer reads client_secret on the
-# desktop. But the bundled google_workspace_mcp Python package still requires
-# CLIENT_SECRET at startup to do its own token refresh per Google API call
-# (see backend/apps/tools_lib/tools_lib.py for the deferred-fix note).
-# Until we fork or replace that MCP in v1.0.30, the secret still ships here.
+# Production .env: just the OAuth helper base URL. Google client_id/secret are no
+# longer shipped: nothing in backend/ or frontend/ reads GOOGLE_OAUTH_CLIENT_{ID,
+# SECRET} at runtime, so we don't bake a secret into the packaged app.
 SHIP_OAUTH_BASE_URL="${OPENSWARM_OAUTH_BASE_URL_OVERRIDE:-https://api.openswarm.com}"
-GOOGLE_CLIENT_ID_SHIP="${GOOGLE_OAUTH_CLIENT_ID:-}"
-GOOGLE_CLIENT_SECRET_SHIP="${GOOGLE_OAUTH_CLIENT_SECRET:-}"
-if [[ -z "$GOOGLE_CLIENT_ID_SHIP" || -z "$GOOGLE_CLIENT_SECRET_SHIP" ]]; then
-    echo "ERROR: GOOGLE_OAUTH_CLIENT_ID/SECRET missing in $ENV_FILE — required for Google MCP."
-    exit 1
-fi
 mkdir -p "$STAGING_DIR/backend"
 cat > "$STAGING_DIR/backend/.env" <<EOF
-# OAuth helper base URL + Google OAuth credentials.
-# OAuth flow itself is cloud-proxied; client_secret is here only because the
-# bundled google_workspace_mcp requires it. v1.0.30 plans to remove this.
+# OAuth helper base URL.
 OPENSWARM_OAUTH_BASE_URL=${SHIP_OAUTH_BASE_URL}
-GOOGLE_OAUTH_CLIENT_ID=${GOOGLE_CLIENT_ID_SHIP}
-GOOGLE_OAUTH_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET_SHIP}
 EOF
 echo "Staged production .env"
 
@@ -446,10 +497,40 @@ printf '\033[1;42;97m%s\033[0m\n' "  It is now safe to modify your codebase."
 printf '\033[1;42;97m%s\033[0m\n' "========================================"
 echo ""
 
+# Provenance stamp: record the exact commit this artifact was built from.
+# electron/build-info.json ships inside the asar; main.js reads it for the
+# startup [provenance] log line and the About panel. Gitignored + regenerated.
+BUILD_SHA=$(git -C "$PROJECT_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)
+BUILD_VERSION=$(node -e "console.log(require('$PROJECT_ROOT/electron/package.json').version)")
+BUILD_CHANNEL=stable; [[ "$BUILD_VERSION" == *-* ]] && BUILD_CHANNEL=experimental
+cat > "$PROJECT_ROOT/electron/build-info.json" <<EOF
+{"sha":"$BUILD_SHA","shortSha":"${BUILD_SHA:0:12}","builtAt":"$(date -u +%Y-%m-%dT%H:%M:%SZ)","channel":"$BUILD_CHANNEL","version":"$BUILD_VERSION"}
+EOF
+echo "Stamped build-info.json: sha=${BUILD_SHA:0:12} channel=$BUILD_CHANNEL"
+
 # Step 5: Package with electron-builder
 echo "[5/5] Packaging with electron-builder..."
 cd "$PROJECT_ROOT/electron"
-npm install
+# npm ci: lockfile-exact, no drift. See frontend note above.
+npm ci
+
+# macOS mouse-clamp native addon: compile both arches into build-staging/mouseclamp/<arch>
+# so extraResources (mouseclamp/${arch}) is populated whichever target gets packed.
+# Cheap (~2s each); fails the build loudly if a slice can't compile rather than
+# silently shipping the crash. macOS-only.
+if [[ "$(uname)" == "Darwin" ]]; then
+    echo "Building mouse-clamp native addon (arm64 + x64)..."
+    bash scripts/build-mouseclamp.sh arm64
+    bash scripts/build-mouseclamp.sh x64
+    bash scripts/build-haptics.sh arm64
+    bash scripts/build-haptics.sh x64
+    echo "Building whisper-server for dictation (arm64 + x64)..."
+    bash scripts/build-whisper.sh arm64
+    bash scripts/build-whisper.sh x64
+    echo "Building fn-watcher for dictation's fn key (arm64 + x64)..."
+    bash scripts/build-fn-watcher.sh arm64
+    bash scripts/build-fn-watcher.sh x64
+fi
 
 # Node's default ~4 GB heap OOMs while codesign'ing the .app on dual-arch
 # publish runs (the .app is ~4.8 GB and electron-builder walks every file
@@ -458,27 +539,19 @@ npm install
 # Caller's NODE_OPTIONS is respected if already set.
 export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=12288}"
 
+# Pack exactly the arches we staged for (BUILD_ARCHS, top of file).
+EB_ARCH_FLAGS=()
+for A in "${BUILD_ARCHS[@]}"; do
+    EB_ARCH_FLAGS+=("--$A")
+done
+
 if $PUBLISH_MODE; then
-    npx electron-builder --mac --arm64 --x64 --publish always
+    npx electron-builder --mac "${EB_ARCH_FLAGS[@]}" --publish always
 elif $SIGN_MODE; then
-    ARCH=$(uname -m)
-    if [[ "$ARCH" == "arm64" ]]; then
-        npx electron-builder --mac --arm64 --publish never
-    elif [[ "$ARCH" == "x86_64" ]]; then
-        npx electron-builder --mac --x64 --publish never
-    else
-        npx electron-builder --mac --publish never
-    fi
+    npx electron-builder --mac "${EB_ARCH_FLAGS[@]}" --publish never
 else
     export CSC_IDENTITY_AUTO_DISCOVERY=false
-    ARCH=$(uname -m)
-    if [[ "$ARCH" == "arm64" ]]; then
-        npx electron-builder --mac --arm64 --publish never
-    elif [[ "$ARCH" == "x86_64" ]]; then
-        npx electron-builder --mac --x64 --publish never
-    else
-        npx electron-builder --mac --publish never
-    fi
+    npx electron-builder --mac "${EB_ARCH_FLAGS[@]}" --publish never
 fi
 
 rm -rf "$PROJECT_ROOT/electron/build-staging"

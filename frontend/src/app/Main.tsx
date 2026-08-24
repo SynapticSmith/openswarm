@@ -1,13 +1,17 @@
-import React, { useMemo, useEffect, useState, useRef, Suspense, lazy } from 'react';
+import React, { useMemo, useEffect, useState, useRef, Suspense } from 'react';
 import { Provider } from 'react-redux';
 import { HashRouter, Routes, Route } from 'react-router-dom';
 import { ThemeProvider as MuiThemeProvider, createTheme, CssBaseline } from '@mui/material';
+import Box from '@mui/material/Box';
+import Fade from '@mui/material/Fade';
 import Snackbar from '@mui/material/Snackbar';
 import Alert from '@mui/material/Alert';
 import { store } from '../shared/state/store';
 import { useAppDispatch, useAppSelector } from '@/shared/hooks';
-import { fetchSettings, updateSettings } from '@/shared/state/settingsSlice';
+import { fetchSettings, updateSettingsPatch, markFreeTrialArmSettled } from '@/shared/state/settingsSlice';
+import { fetchSubscriptionStatus } from '@/shared/state/subscriptionsSlice';
 import { fetchModels } from '@/shared/state/modelsSlice';
+import { updateSessionModel } from '@/shared/state/agentsSlice';
 import { API_BASE } from '@/shared/config';
 import {
   setAppVersion,
@@ -18,74 +22,56 @@ import {
   setUpdateError,
 } from '@/shared/state/updateSlice';
 import AppShell from './components/Layout/AppShell';
-import DashboardSelection from './pages/DashboardSelection/DashboardSelection';
-import ErrorBoundary from './components/ErrorBoundary';
-// Lazy: heavy pages that aren't on the first-paint path.
-const Skills = lazy(() => import('./pages/Skills/Skills'));
-const Tools = lazy(() => import('./pages/Tools/Tools'));
-const Modes = lazy(() => import('./pages/Modes/Modes'));
-const Views = lazy(() => import('./pages/Views/Views'));
-const Customization = lazy(() => import('./pages/Customization/Customization'));
-const Analytics = lazy(() => import('./pages/Analytics/Analytics'));
-const OnboardingRoot = lazy(() =>
+import ImportEntryPoint from './components/share/ImportEntryPoint';
+import DashboardAutoEnter from './pages/DashboardAutoEnter/DashboardAutoEnter';
+import ErrorBoundary from './components/feedback/ErrorBoundary';
+import { setPanelMode, disableOnboardingAfterCrash } from '@/shared/state/onboardingProgressSlice';
+
+const Analytics = React.lazy(() => import('./pages/Analytics/Analytics'));
+const OnboardingV3Root = React.lazy(() => import('./components/OnboardingV3/OnboardingV3Root'));
+const SignInRequiredGate = React.lazy(() => import('./components/overlays/SignInRequiredGate'));
+const OnboardingRoot = React.lazy(() =>
   import('./components/Onboarding').then((m) => ({ default: m.OnboardingRoot })),
 );
-const SignInGate = lazy(() => import('./components/SignInGate'));
 
-// Idle-prefetch the lazy page chunks so first-click on any sidebar
-// entry doesn't pay 200-600ms for the webpack chunk download. Each
-// `void import('...')` triggers webpack to stream the chunk in the
-// background; React.lazy returns the cached module instantly when the
-// user finally navigates. We do them sequentially inside one idle
-// callback to avoid all six firing at once and contending for network
-// + parse time during first paint.
 if (typeof window !== 'undefined') {
-  // Map sidebar paths to their dynamic imports so a hover/mouseenter on
-  // the sidebar can preload the chunk before the click. By the time the
-  // user actually clicks (~100-300ms after hover), the chunk is parsed
-  // and React.lazy resolves instantly. Exposed on window so AppShell
-  // can call it without prop-drilling. Each entry is idempotent;
-  // webpack dedupes repeated dynamic imports.
+  // Diagnostic global error capture. The packaged bundle has no source maps, so without these handlers the only thing that reaches main-process stderr is "Uncaught TypeError: ... (bundle.js:2)" with zero stack context. Forward error.stack and Redux action.type when available so we can pinpoint the offender across the chat-spawn / workflow rendering paths even in minified prod.
+  window.addEventListener('error', (e) => {
+    try {
+      // eslint-disable-next-line no-console
+      console.error('[diag][window.error]', e.message, '@', e.filename, ':', e.lineno, ':', e.colno, '\nstack:\n', e.error && (e.error as Error).stack);
+    } catch { /* never let the handler itself throw */ }
+  });
+  window.addEventListener('unhandledrejection', (e) => {
+    try {
+      const reason = (e as PromiseRejectionEvent).reason;
+      // eslint-disable-next-line no-console
+      console.error('[diag][window.unhandledrejection]', reason && reason.message, '\nstack:\n', reason && reason.stack);
+    } catch { /* never let the handler itself throw */ }
+  });
+
   (window as any).__openswarmPrefetchRoute = (path: string) => {
     switch (path) {
-      case '/skills': void import('./pages/Skills/Skills'); return;
-      case '/actions':
-      case '/tools': void import('./pages/Tools/Tools'); return;
-      case '/modes': void import('./pages/Modes/Modes'); return;
       case '/views':
-      case '/apps': void import('./pages/Views/Views'); return;
-      case '/customization': void import('./pages/Customization/Customization'); return;
       case '/analytics': void import('./pages/Analytics/Analytics'); return;
     }
   };
   const prefetchAll = () => {
-    void import('./pages/Views/Views');
-    void import('./pages/Skills/Skills');
-    void import('./pages/Tools/Tools');
-    void import('./pages/Modes/Modes');
-    void import('./pages/Customization/Customization');
     void import('./pages/Analytics/Analytics');
   };
-  // Tighter idle deadline (was 4000ms): we WANT these chunks loaded
-  // before the user's first click, so don't let the browser defer them
-  // indefinitely. Fallback timeout reduced from 2000ms to 500ms for the
-  // same reason. The cost during initial render is small (one chunk
-  // parse per route, deferred); the cost of paying it on first click
-  // is a multi-hundred-ms freeze.
   const ric = (window as any).requestIdleCallback as
     | ((cb: () => void, opts?: { timeout?: number }) => number)
     | undefined;
   if (ric) ric(prefetchAll, { timeout: 1500 });
   else window.setTimeout(prefetchAll, 500);
 }
-import { report, getSessionTraceState, getRecentActions } from '@/shared/serviceClient';
+import { report, reportAppOpened, getSessionTraceState, getRecentActions } from '@/shared/serviceClient';
+import { installUxSignals } from '@/shared/uxSignals';
 import { useRouteTracker } from '@/shared/hooks/useRouteTracker';
-import { useKeyboardShortcuts } from '@/shared/hooks/useKeyboardShortcuts';
 import { useDeepLink } from '@/shared/hooks/useDeepLink';
 import { useWindowFocus } from '@/shared/hooks/useWindowFocus';
 import { useInteractionHeartbeat } from '@/shared/hooks/useInteractionHeartbeat';
-import KeyboardShortcutsHelp from './components/KeyboardShortcutsHelp';
-import { ThemeProvider, useThemeMode, useClaudeTokens } from '@/shared/styles/ThemeContext';
+import { ThemeProvider, useThemeMode, useThemeAccent, useClaudeTokens } from '@/shared/styles/ThemeContext';
 import { ClaudeTokens } from '@/shared/styles/claudeTokens';
 
 function buildMuiTheme(c: ClaudeTokens, mode: 'light' | 'dark') {
@@ -209,18 +195,9 @@ function buildMuiTheme(c: ClaudeTokens, mode: 'light' | 'dark') {
   });
 }
 
-const ShortcutsProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  useKeyboardShortcuts();
-  return <>{children}<KeyboardShortcutsHelp /></>;
-};
-
 const DeepLinkListener: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   useDeepLink();
-  // Window blur/focus → analytics events (temp-churn signal).
   useWindowFocus();
-  // Single global interaction-timestamp recorder. Powers idle-dim and
-  // similar UX, and gives the session-close dump a real "last user
-  // interaction" timestamp.
   useInteractionHeartbeat();
   return <>{children}</>;
 };
@@ -228,89 +205,109 @@ const DeepLinkListener: React.FC<{ children: React.ReactNode }> = ({ children })
 const SettingsLoader: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const dispatch = useAppDispatch();
   const { setMode: setThemeMode } = useThemeMode();
+  const { setAccent, setGradient } = useThemeAccent();
   const theme = useAppSelector((s) => s.settings.data.theme);
+  const accentColor = useAppSelector((s) => s.settings.data.accent_color);
+  const accentGradient = useAppSelector((s) => s.settings.data.accent_gradient);
   const loaded = useAppSelector((s) => s.settings.loaded);
+  const settled = useAppSelector((s) => s.settings.settled);
   const allowExperimentalUpdates = useAppSelector((s) => s.settings.data.allow_experimental_updates);
   useEffect(() => {
     dispatch(fetchSettings());
     dispatch(fetchModels());
-    // Reconcile OpenSwarm Pro state with Stripe on every launch so a
-    // missed webhook (cancel, upgrade, renewal) can't leave the user
-    // wedged on stale info. Fire-and-forget; if the cloud is unreachable
-    // we simply keep whatever local state we already had.
+    // Boot race (ENG-207): the renderer can beat the backend up by many seconds, and a hidden
+    // window's timers get App-Napped, so a one-shot fetch that lost the race stayed lost until a
+    // manual reload. Retry the two bootstrap reads until settings answer, and re-kick on focus /
+    // visibility so a napped window heals the moment anyone looks at it.
+    let bootTimer: ReturnType<typeof setInterval> | null = null;
+    const bootRetry = () => {
+      const st = store.getState();
+      const settingsOk = st.settings.loaded;
+      const modelsOk = st.models.loaded && !st.models.failed;
+      if (settingsOk && modelsOk) {
+        if (bootTimer) { clearInterval(bootTimer); bootTimer = null; }
+        return;
+      }
+      if (!settingsOk) dispatch(fetchSettings());
+      if (!modelsOk) dispatch(fetchModels());
+    };
+    bootTimer = setInterval(bootRetry, 3000);
+    window.addEventListener('focus', bootRetry);
+    document.addEventListener('visibilitychange', bootRetry);
+    // Report the app launch with the browser's canonical tz/locale so the backend can emit analytics app_lifecycle.opened with values that work in packaged, dev, and open-source builds. Guarded once per page load; backend dedupes per process.
+    reportAppOpened();
+    // Connected subscriptions live in their own slice; without this the dashboard (and the onboarding gate) think no model is connected until the user opens Settings > Models, so a fresh launch shows a false "connect a model" empty state and the welcome cursor never fires. Refetched after sync + on focus below.
+    dispatch(fetchSubscriptionStatus());
     fetch(`${API_BASE}/subscription/sync`, { method: 'POST' })
       .then((r) => {
         if (r.ok) dispatch(fetchSettings());
       })
-      .catch(() => { /* offline — next launch will reconcile */ });
+      .catch(() => {})
+      .finally(() => {
+        // Arm the zero-config free trial when nothing is connected so a brand-new user can run an agent immediately. The backend no-ops if a real key or subscription exists, so this is safe to fire on every launch.
+        fetch(`${API_BASE}/subscription/free-trial/mint`, { method: 'POST' })
+          .catch(() => {})
+          // The backend arms server-side regardless of whether the browser can read the mint response (a transient boot-time CORS/timing miss makes `data` unreadable), so refetch unconditionally, the GET is the only reliable signal the UI gets that it armed.
+          .finally(() => { dispatch(fetchSettings()); dispatch(fetchSubscriptionStatus()); dispatch(markFreeTrialArmSettled()); });
+      });
+    return () => {
+      if (bootTimer) clearInterval(bootTimer);
+      window.removeEventListener('focus', bootRetry);
+      document.removeEventListener('visibilitychange', bootRetry);
+    };
   }, [dispatch]);
 
-  // Refetch settings when the window regains focus. Catches every out-of-
-  // band settings mutation that doesn't come through a renderer-dispatched
-  // thunk: Stripe checkout's bearer-handoff page POSTing /api/subscription/
-  // activate, the new sign-in flow's bearer-handoff POSTing /api/auth/
-  // signin-activate, manual ~/.openswarm/settings.json edits, etc. Throttled
-  // by the browser's natural focus cadence (one refetch per Cmd-Tab back).
   useEffect(() => {
-    const onFocus = () => { dispatch(fetchSettings()); };
+    const onFocus = () => { dispatch(fetchSettings()); dispatch(fetchSubscriptionStatus()); };
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
   }, [dispatch]);
+
+  // 9Router starts in the BACKGROUND now, so the boot fetches above can land while it's still coming up: /models omits subscription models and /subscriptions/status reports nothing connected, leaving the picker empty and a real sub looking disconnected. The only other re-sync is window 'focus', which never fires on a window that's already focused at launch, so it used to stay broken until a manual Cmd+Shift+R. Re-pull models + status until 9Router answers (running), capped so a machine where it never comes up doesn't poll forever.
+  const nineRouterUp = useAppSelector((s) => s.subscriptions.status?.running === true);
+  useEffect(() => {
+    if (nineRouterUp) {
+      // 9Router answered, but its provider list (/api/providers) can lag is_running by a beat on a cold start, so the fetch that flipped us 'up' may still be missing subscription rows. Two bounded follow-up pulls catch them, then we stop. When there's genuinely no sub this is just a couple of cheap localhost GETs, never a wait on something that doesn't exist.
+      const t1 = window.setTimeout(() => { dispatch(fetchSubscriptionStatus()); dispatch(fetchModels()); }, 1500);
+      const t2 = window.setTimeout(() => { dispatch(fetchSubscriptionStatus()); dispatch(fetchModels()); }, 3500);
+      return () => { window.clearTimeout(t1); window.clearTimeout(t2); };
+    }
+    let ticks = 0;
+    const id = window.setInterval(() => {
+      ticks += 1;
+      dispatch(fetchSubscriptionStatus());
+      dispatch(fetchModels());
+      if (ticks >= 30) window.clearInterval(id);
+    }, 1500);
+    return () => window.clearInterval(id);
+  }, [nineRouterUp, dispatch]);
 
   useEffect(() => {
     if (loaded) setThemeMode(theme as 'light' | 'dark');
   }, [loaded, theme, setThemeMode]);
 
+  // Effect re-fires only when the persisted value changes, so live pad drags (context-only until finish() patches) never get snapped back by a mid-drag settings refetch.
+  useEffect(() => {
+    if (loaded) setAccent(accentColor ?? null);
+  }, [loaded, accentColor, setAccent]);
+
+  // Object identity churns on every settings fetch, so key the effect on the serialized stops.
+  const gradientKey = JSON.stringify(accentGradient ?? null);
+  useEffect(() => {
+    if (loaded) setGradient(accentGradient ?? null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded, gradientKey, setGradient]);
+
   useEffect(() => {
     if (!loaded) return;
     (window as any).openswarm?.setAllowPrerelease?.(allowExperimentalUpdates);
   }, [loaded, allowExperimentalUpdates]);
+  useEffect(() => installUxSignals(), []);
+  // Hold paint until the settings fetch SETTLES so the user's theme renders first; Electron's ready-to-show relies on this. Settling, not succeeding: a backend that never answers used to leave a blank window forever.
+  if (!settled) return null;
   return <>{children}</>;
 };
 
-// Sign-in gate. Sits between SettingsLoader and DefaultModelGuard so the
-// gate is the very first thing a user without a user_id sees.
-//
-// In v2 the gate is **mandatory** — no skip link, no soft/hard split.
-// The user must sign in (Google or email/password+verification code) before
-// the rest of the app is interactive. Already-signed-in users skip the gate.
-// Existing paid Stripe users without explicit user_id also skip — their
-// bearer is valid even though user_id might not be backfilled yet.
-
-const SignInGateLoader: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const dispatch = useAppDispatch();
-  const settings = useAppSelector((s) => s.settings.data);
-  const settingsLoaded = useAppSelector((s) => s.settings.loaded);
-
-  const alreadySignedIn = Boolean(settings.user_id || settings.openswarm_bearer_token);
-
-  // Poll settings every 2s while the gate is up so the moment the sign-in
-  // flow completes (browser POSTs /api/auth/signin-activate, local backend
-  // persists user_id to settings.json), we re-read settings and the gate
-  // auto-dismisses without the user clicking anything.
-  useEffect(() => {
-    if (!settingsLoaded || alreadySignedIn) return;
-    const id = setInterval(() => { dispatch(fetchSettings()); }, 2000);
-    return () => clearInterval(id);
-  }, [dispatch, settingsLoaded, alreadySignedIn]);
-
-  if (!settingsLoaded) return null;
-  if (alreadySignedIn) return <>{children}</>;
-
-  return (
-    <>
-      {children}
-      <Suspense fallback={null}>
-        <SignInGate />
-      </Suspense>
-    </>
-  );
-};
-
-// Priority order for picking a default model when the user's stored
-// default_model is unreachable (no matching provider connected). The user's
-// preferred fallback ordering: direct provider keys first, then OpenSwarm
-// Pro, then Copilot-powered OpenSwarm free tier.
 const DEFAULT_MODEL_PRIORITY: string[] = [
   'Anthropic',
   'OpenAI',
@@ -319,13 +316,10 @@ const DEFAULT_MODEL_PRIORITY: string[] = [
   'OpenSwarm',
 ];
 
-// Preferred model pick inside each provider group. Ordered by the user's
-// stated preference: Sonnet mid-tier for Claude, GPT-5.4 Mini for OpenAI,
-// Flash for Gemini, and conservative picks for the shared tiers.
 const DEFAULT_MODEL_PICKS: Record<string, string[]> = {
-  Anthropic: ['sonnet-cc', 'sonnet'],
-  OpenAI: ['gpt-5.4-mini', 'gpt-5.4'],
-  Google: ['gemini-2.5-flash', 'gemini-3-flash', 'gemini-2.5-pro'],
+  Anthropic: ['opus-5-cc', 'opus-5', 'opus-5-api', 'sonnet-5-cc', 'sonnet-5'],
+  OpenAI: ['gpt-5.6', 'gpt-5.6-api', 'gpt-5.5', 'gpt-5.5-api'],
+  Google: ['gemini-3.6-flash-api', 'gemini-3.5-flash-api', 'gemini-3.1-flash-lite'],
   'OpenSwarm Pro': ['sonnet', 'opus'],
   OpenSwarm: ['gpt-5-mini', 'claude-haiku-4.5', 'gpt-4.1'],
 };
@@ -348,22 +342,25 @@ function pickFallbackModel(
   return null;
 }
 
-// Reconciles the stored default_model against the set of models actually
-// reachable given the user's current connections. When the stored value is
-// unavailable, falls back per DEFAULT_MODEL_PRIORITY and shows a one-time
-// warning so the user knows why their default changed.
+/** Reconciles stored default_model against reachable models; falls back per DEFAULT_MODEL_PRIORITY and warns once. */
 const DefaultModelGuard: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const dispatch = useAppDispatch();
   const settings = useAppSelector((s) => s.settings.data);
   const settingsLoaded = useAppSelector((s) => s.settings.loaded);
   const byProvider = useAppSelector((s) => s.models.byProvider);
   const modelsLoaded = useAppSelector((s) => s.models.loaded);
+  // Until 9Router answers, /models omits subscription models, so the saved default can look "no longer available" when it's really just not loaded yet. Reconciling then would clobber a real sub user's default down to a fallback (and persist it). Only reconcile against the complete list.
+  const nineRouterUp = useAppSelector((s) => s.subscriptions.status?.running === true);
+  // A primitive fingerprint, not the sessions map: subscribing the app ROOT to whole sessions re-rendered it on every stream tick; this only changes when some session's MODEL changes.
+  const sessionModelsKey = useAppSelector((s) => Object.values(s.agents.sessions).map((x) => x.model || '').join('|'));
+  const connectionMode = useAppSelector((s) => s.settings.data.connection_mode);
+  const freeTrialRemaining = useAppSelector((s) => s.settings.data.free_trial_remaining);
 
-  const [warning, setWarning] = useState<{ from: string; to: string; provider: string } | null>(null);
+  const [sessionSwitch, setSessionSwitch] = useState<{ toFreeTrial: boolean; runs: number | null; toLabel: string } | null>(null);
   const pendingRef = useRef(false);
 
   useEffect(() => {
-    if (!settingsLoaded || !modelsLoaded) return;
+    if (!settingsLoaded || !modelsLoaded || !nineRouterUp) return;
     if (pendingRef.current) return;
     if (Object.keys(byProvider).length === 0) return;
 
@@ -374,36 +371,116 @@ const DefaultModelGuard: React.FC<{ children: React.ReactNode }> = ({ children }
     const fallback = pickFallbackModel(byProvider);
     if (!fallback || fallback.value === settings.default_model) return;
 
-    const fromLabel = flat.find((m) => m.value === settings.default_model)?.label ?? settings.default_model;
+    // Persist the fallback so the stored default is never a dead model, and surface the same blue banner the per-session reconcile uses (no separate yellow notice, it just doubled up).
     pendingRef.current = true;
-    dispatch(updateSettings({ ...settings, default_model: fallback.value }))
+    dispatch(updateSettingsPatch({ default_model: fallback.value }))
       .finally(() => {
         pendingRef.current = false;
       });
-    setWarning({ from: fromLabel, to: fallback.label, provider: fallback.provider });
-  }, [settingsLoaded, modelsLoaded, byProvider, settings, dispatch]);
+    setSessionSwitch({ toFreeTrial: connectionMode === 'free-trial', runs: freeTrialRemaining ?? null, toLabel: fallback.label });
+  }, [settingsLoaded, modelsLoaded, nineRouterUp, connectionMode, freeTrialRemaining, byProvider, settings, dispatch]);
+
+  // Same staleness per session: a session pinned to a now-gone model (e.g. gpt-5.4-api after its key is disconnected) snags on the next send since the send carries that model, so reconcile open sessions to the valid default/fallback and warn once.
+  useEffect(() => {
+    if (!settingsLoaded || !modelsLoaded) return;
+    // free-trial/pro model lists don't wait on 9Router sub enumeration, so don't gate them on nineRouterUp (often false on the free lane) or a stranded session never recovers.
+    if (!nineRouterUp && connectionMode !== 'free-trial' && connectionMode !== 'openswarm-pro') return;
+    if (Object.keys(byProvider).length === 0) return;
+    const flat = Object.values(byProvider).flat();
+    const valid = new Set(flat.map((m) => m.value));
+    if (valid.size === 0) return;
+    const fallback = pickFallbackModel(byProvider);
+    if (!fallback) return;
+    const target = valid.has(settings.default_model) ? settings.default_model : fallback.value;
+    let switched = false;
+    for (const sess of Object.values(store.getState().agents.sessions)) {
+      if (sess.model && !valid.has(sess.model)) {
+        switched = true;
+        dispatch(updateSessionModel({ sessionId: sess.id, model: target }));
+      }
+    }
+    if (switched) {
+      const toLabel = flat.find((m) => m.value === target)?.label ?? target;
+      setSessionSwitch({ toFreeTrial: connectionMode === 'free-trial', runs: freeTrialRemaining ?? null, toLabel });
+    }
+  }, [settingsLoaded, modelsLoaded, nineRouterUp, connectionMode, freeTrialRemaining, byProvider, sessionModelsKey, settings, dispatch]);
 
   return (
     <>
       {children}
       <Snackbar
-        open={!!warning}
-        autoHideDuration={8000}
-        onClose={() => setWarning(null)}
-        anchorOrigin={{ vertical: 'bottom', horizontal: 'right' }}
+        open={!!sessionSwitch}
+        autoHideDuration={9000}
+        onClose={() => setSessionSwitch(null)}
+        anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}
       >
         <Alert
-          severity="warning"
+          severity="info"
           variant="filled"
-          onClose={() => setWarning(null)}
-          sx={{ fontSize: '0.8rem' }}
+          onClose={() => setSessionSwitch(null)}
+          sx={{ fontSize: '0.8125rem' }}
         >
-          {warning && (
-            <>Default model <b>{warning.from}</b> is no longer available — switched to <b>{warning.to}</b> ({warning.provider}).</>
-          )}
+          {sessionSwitch && (sessionSwitch.toFreeTrial ? (
+            <>Your model isn't connected, you're on the free trial now{sessionSwitch.runs != null ? <> ({sessionSwitch.runs} runs left)</> : null}.</>
+          ) : (
+            <>Your model isn't available anymore, switched to <b>{sessionSwitch.toLabel}</b>.</>
+          ))}
         </Alert>
       </Snackbar>
     </>
+  );
+};
+
+/** Surfaces a brief recovery chip if the crash-watchdog relaunched us last cycle.
+ *  Mac-only path (watchdog only runs on darwin); main.js returns null elsewhere.
+ *  Fade in over 250ms, hold for 8s, fade out over 300ms. No interaction required;
+ *  sessions are server-side so reattachment is automatic. */
+const CrashRecoveryChip: React.FC = () => {
+  const [show, setShow] = React.useState(false);
+  const [mounted, setMounted] = React.useState(false);
+  React.useEffect(() => {
+    const api = (window as any).openswarm as OpenSwarmAPI | undefined;
+    if (!api?.getCrashRecoveryInfo) return;
+    api.getCrashRecoveryInfo().then((info) => {
+      if (info) {
+        setMounted(true); setShow(true);
+        // The crash was captured locally but analytics never heard about it; a silent GPU/renderer
+        // death is exactly the failure class telemetry must count (flight-recorder family A).
+        const i = info as { kind?: string; details?: { reason?: string; exitCode?: number } };
+        report('process', 'crash_recovered', {
+          crash_kind: i.kind ?? 'unknown',
+          reason: i.details?.reason ?? null,
+          exit_code: i.details?.exitCode ?? null,
+        });
+      }
+    }).catch(() => {});
+  }, []);
+  React.useEffect(() => {
+    if (!show) return;
+    const t = setTimeout(() => setShow(false), 8000);
+    return () => clearTimeout(t);
+  }, [show]);
+  if (!mounted) return null;
+  return (
+    <Fade in={show} timeout={{ enter: 250, exit: 300 }} unmountOnExit>
+      <Box sx={{
+        position: 'fixed', top: 16, right: 16, zIndex: 1500,
+        display: 'flex', alignItems: 'center', gap: 1,
+        bgcolor: 'background.paper',
+        border: '1px solid', borderColor: 'divider',
+        boxShadow: 3, borderRadius: '10px',
+        px: 1.75, py: 1, fontSize: '0.875rem',
+        maxWidth: 360,
+      }}>
+        <Box component="span" sx={{
+          width: 8, height: 8, borderRadius: '50%',
+          bgcolor: 'success.main',
+        }} />
+        <Box component="span">
+          We had a hiccup and brought you back. Your sessions are still here.
+        </Box>
+      </Box>
+    </Fade>
   );
 };
 
@@ -480,48 +557,71 @@ const ThemedApp: React.FC = () => {
       <CssBaseline />
       <HashRouter>
         <RouteTrackerMount />
-        <ShortcutsProvider>
-          <SettingsLoader>
-            <SignInGateLoader>
+        <SettingsLoader>
             <DefaultModelGuard>
             <UpdateListener>
+              <CrashRecoveryChip />
+              <ImportEntryPoint />
               <DeepLinkListener>
                 <ErrorBoundary scope="routes">
                   <Suspense fallback={null}>
                     <Routes>
                       <Route element={<AppShell />}>
-                        <Route path="/" element={<DashboardSelection />} />
-                        {/* Dashboard route is a no-op stub — the actual <Dashboard /> is rendered
-                            persistently inside AppShell so its webviews survive navigation between
-                            routes. This route exists only so React Router matches the URL. */}
+                        <Route path="/" element={<DashboardAutoEnter />} />
+                        {/* Dashboard renders persistently in AppShell so webviews survive nav. */}
                         <Route path="/dashboard/:id" element={null} />
-                        <Route path="/customization" element={<Customization />} />
-                        <Route path="/skills" element={<Skills />} />
-                        <Route path="/actions" element={<Tools />} />
-                        <Route path="/modes" element={<Modes />} />
-                        <Route path="/apps" element={<Views />} />
-                        <Route path="/apps/:id" element={<Views />} />
                         <Route path="/analytics" element={<Analytics />} />
                       </Route>
                     </Routes>
                   </Suspense>
                 </ErrorBoundary>
+                <OnboardingErrorGuard>
+                  <Suspense fallback={null}>
+                    <OnboardingRoot />
+                  </Suspense>
+                </OnboardingErrorGuard>
+                <OnboardingErrorGuard>
+                  <Suspense fallback={null}>
+                    <OnboardingV3Root />
+                  </Suspense>
+                </OnboardingErrorGuard>
                 <Suspense fallback={null}>
-                  <OnboardingRoot />
+                  <SignInRequiredGate />
                 </Suspense>
               </DeepLinkListener>
             </UpdateListener>
             </DefaultModelGuard>
-            </SignInGateLoader>
           </SettingsLoader>
-        </ShortcutsProvider>
       </HashRouter>
     </MuiThemeProvider>
   );
 };
 
-// Tiny mount-point so the route-tracker hook can use useLocation() (which
-// requires a Router ancestor). Lives inside HashRouter, runs once.
+/**
+ * Onboarding must never be able to take the whole app down. It mounts beside the
+ * routes (not under them), so before this guard a render throw bubbled to the root
+ * boundary and blanked everything. Here we catch it locally: keep the dashboard
+ * alive (fallback null), report it under its own scope so the stack finally shows
+ * up in telemetry, and dismiss the tour in storage so the next launch doesn't drop
+ * the user straight back into the same crash. Settings > restart tour re-enables it.
+ */
+const OnboardingErrorGuard: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const dispatch = useAppDispatch();
+  return (
+    <ErrorBoundary
+      scope="onboarding"
+      fallback={null}
+      onError={() => {
+        try { dispatch(setPanelMode('hidden')); } catch {}
+        disableOnboardingAfterCrash();
+      }}
+    >
+      {children}
+    </ErrorBoundary>
+  );
+};
+
+// useRouteTracker calls useLocation, must be inside HashRouter.
 const RouteTrackerMount: React.FC = () => {
   useRouteTracker();
   return null;

@@ -1,44 +1,18 @@
-# frontend/CLAUDE.md
+# frontend — conventions (TypeScript)
 
-React 18 + TypeScript + webpack 5 + Redux. Entry: `src/app/Main.tsx`. Dev server on `:3000` proxies REST and WebSocket to backend on `:8324`. See root `CLAUDE.md` for repo-wide constraints.
+All conventions in the root `CLAUDE.md` apply here. The naming and structure rules carry over; the
+Python-only rules do not. Specifically:
 
-## Coding precedences
+- **No leading `_`** on any name, and **no barrels** (`index.ts` that only re-exports).
+- **Single-purpose file naming** — a one-export file is named after its export.
+- **Type everything** under strict `tsconfig`; model data with typed interfaces, not untyped
+  objects (the TS equivalent of "no bare dicts").
+- **Comments are ONE line each, no exceptions** (`//` — never stack into a multi-line block); keep
+  only WHY/gotcha, delete restating or dead-code comments. JSDoc blocks are exempt.
+- **No gratuitous blank lines** — never stack 2+ blanks; keep imports tight.
+- **Does not apply (Python-only):** `@typechecked`, pydantic `BaseModel`, the no-relative-imports
+  rule (the frontend uses the `@/` path alias and local relative imports), and `p-private`.
 
-Full precedences live in root [CLAUDE.md](../.claude/CLAUDE.md). Always: **understand the end goal before coding** (what does the user actually need?); **reuse before you write** (grep existing components / hooks / Redux slices, most needs already have one); ~300 LOC/file ceiling; downward-tree imports (`shared/` → `app/components/` → `pages/`); no comments except WHY-non-obvious; **no em-dashes or en-dashes anywhere** (`—`, `–`); say IDK to the user when you don't know, then go find out; manually exercise the UI after meaningful changes; weigh speed (no double renders), efficiency, robustness, UX (loading/error/animation states), and security on every change.
-
-## Run
-
-- Dev (full stack): `bash run.sh`.
-- Dev (frontend only): `bash frontend/run.sh` (runs `npm install` then `npm run dev`).
-- No JS/TS test runner is wired up. Changes must be manually exercised in the running app before merging.
-
-## Key concepts
-
-- **Spatial dashboard.** Agents are draggable nodes on a canvas; layout + selection state lives in Redux.
-- **Settings draft persistence.** `AppSettings.dismissed_mcp_suggestions` is a map of MCP id → ISO timestamp; preserve this shape when modifying settings serialization.
-- **Onboarding wizard** (`src/app/components/Onboarding/`). 8-step agentic cursor walkthrough. Cursor offsets, fit-to-view, AC popup timing, and group-meta dedup were each delicate to land; verify visually after touching this code. Note: steps 3/5/6 launch real agent sessions that hit the cloud's analytics ingest, so don't treat them as visual-only.
-- **SignInGate** (`src/app/components/SignInGate.tsx`, mounted in `Main.tsx`). First-launch gate that captures `user_id` + email via Google OAuth or email magic link, hitting the cloud's `/api/auth/{google,email}/*`. Auto-dismisses for users with a valid bearer.
-- **Custom providers.** `AppSettings.custom_providers: CustomProvider[]` supports any OpenAI-compatible endpoint (e.g. LM Studio).
-
-## Conventions
-
-- TS only; no PropTypes.
-- No eslint/prettier config; match nearby files.
-- Onboarding-copy placeholders shaped like real API keys (`sk-ant-api03-…`) are already allowlisted in `.gitleaks.toml`. Reuse the existing placeholder rather than introducing new "example" tokens.
-- MCP suggestion UI must surface only the vetted/default set; never expose the full upstream registry to users.
-
-## Dev vs production
-
-The dev server (`webpack-dev-server` on `:3000`) and the packaged DMG/EXE serve the app differently. Test in the packaged build for any change touching the items below.
-
-- **Server:** dev uses webpack-dev-server with HMR and a `/api/*` + `/ws/*` proxy to `:8324`. Prod loads built static `dist/` from inside an Electron `asar` archive via `file://`.
-- **API + WS:** in both modes, the backend lives at `localhost:8324` with bearer-token auth. Dev relies on the dev-server proxy; prod fetches direct. Don't bake in dev-only proxy assumptions.
-- **Asset paths:** `public/` files are served at `/` in dev. In prod, asset URLs resolve relative to a `file://` document; prefer relative imports/URLs over absolute `/foo.png`.
-- **Source maps + HMR:** dev only. Prod runs minified bundles; console errors land in the Terminal pane's `[FRONTEND]` lines.
-
-When you touch routing, fetch wiring, asset loading, or WS plumbing, build with `npm run build` and run the packaged DMG/EXE to verify.
-
-## Pitfalls
-
-- Direct LLM calls from the frontend bypass the backend's provider routing and MCP gate. Don't add them; route through `/api/*` instead.
-- Webpack-dev-server hot reload occasionally loses WS state; full page reload after backend restarts.
+Known gaps to fix over time, not perpetuate: `no-underscore-names` / `p-private` are currently
+backend-only, and `eslint.config.mjs` still suggests a `_` prefix to silence unused-variable
+warnings — remove the unused binding instead of prefixing it.

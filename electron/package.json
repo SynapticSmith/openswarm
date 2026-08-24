@@ -1,7 +1,9 @@
 {
   "name": "openswarm",
-  "version": "1.1.38",
+  "version": "1.7.7",
+  "license": "AGPL-3.0-only",
   "description": "OpenSwarm — AI Agent Orchestrator",
+  "author": "openswarm-ai",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
@@ -13,28 +15,43 @@
     "dist:win": "electron-builder --win --x64 --publish never",
     "dist:win:publish": "electron-builder --win --x64 --publish always",
     "dist:all": "electron-builder --mac --win --linux",
-    "test": "node --test affiliateTracking.test.js"
+    "test": "node --test affiliateTracking.test.js updateErrorMessage.test.js selectWebauthnAccount.test.js voice/streamingVoice.test.js",
+    "test:mouseclamp": "bash native/mouseclamp/run-tests.sh"
   },
   "dependencies": {
-    "electron-updater": "^6.3.0",
-    "get-port": "^5.1.1"
+    "electron-updater": "6.8.3",
+    "get-port": "5.1.1",
+    "uiohook-napi": "^1.5.5"
   },
   "devDependencies": {
-    "@electron/notarize": "^3.1.1",
-    "cross-env": "^7.0.3",
-    "electron": "castlabs/electron-releases#v40.7.0+wvcus",
-    "electron-builder": "^25.1.0"
+    "@electron/notarize": "3.1.1",
+    "cross-env": "7.0.3",
+    "electron": "github:castlabs/electron-releases#v42.3.3+wvcus",
+    "electron-builder": "^26.8.1",
+    "electron-builder-squirrel-windows": "^26.8.1"
   },
   "build": {
     "appId": "com.clusterlabs.openswarm",
     "productName": "OpenSwarm",
-    "electronLanguages": ["en"],
+    "afterPack": "./build/after-pack.js",
+    "electronLanguages": [
+      "en",
+      "en-US"
+    ],
     "electronDownload": {
       "mirror": "https://github.com/castlabs/electron-releases/releases/download/v"
     },
     "directories": {
       "output": "dist"
     },
+    "files": [
+      "**/*",
+      "!python-env",
+      "!python-env/**",
+      "!build-staging",
+      "!build-staging/**",
+      "!**/*.test.js"
+    ],
     "icon": "build/icon.png",
     "mac": {
       "icon": "build/icon.icns",
@@ -44,12 +61,56 @@
       ],
       "category": "public.app-category.developer-tools",
       "hardenedRuntime": true,
+      "notarize": false,
+      "extendInfo": {
+        "NSFaceIDUsageDescription": "OpenSwarm uses Touch ID to sign you in to websites with passkeys.",
+        "NSMicrophoneUsageDescription": "OpenSwarm uses the microphone for voice dictation."
+      },
+      "provisioningProfile": "build/embedded.provisionprofile",
       "entitlements": "build/entitlements.mac.plist",
-      "entitlementsInherit": "build/entitlements.mac.plist"
+      "entitlementsInherit": "build/entitlements.mac.inherit.plist",
+      "extraResources": [
+        {
+          "from": "build-staging/mouseclamp/${arch}",
+          "to": "mouseclamp",
+          "filter": [
+            "**/*"
+          ]
+        },
+        {
+          "from": "build-staging/fn-watcher/${arch}",
+          "to": "fn-watcher",
+          "filter": [
+            "**/*"
+          ]
+        },
+        {
+          "from": "build-staging/haptics/${arch}",
+          "to": "haptics",
+          "filter": [
+            "**/*"
+          ]
+        },
+        {
+          "from": "build-staging/whisper/${arch}",
+          "to": "whisper",
+          "filter": [
+            "**/*"
+          ]
+        },
+        {
+          "from": "build-staging/python-env/${arch}",
+          "to": "python-env",
+          "filter": [
+            "**/*"
+          ]
+        }
+      ]
     },
     "dmg": {
       "artifactName": "OpenSwarm-${arch}.${ext}",
       "title": "OpenSwarm ${version}",
+      "size": "5000000K",
       "contents": [
         {
           "x": 130,
@@ -65,16 +126,33 @@
     },
     "win": {
       "icon": "build/icon.ico",
+      "extraResources": [
+        {
+          "from": "python-env",
+          "to": "python-env",
+          "filter": [
+            "**/*"
+          ]
+        }
+      ],
       "target": [
         {
-          "target": "nsis",
-          "arch": ["x64"]
+          "target": "squirrel",
+          "arch": [
+            "x64"
+          ]
         }
       ],
       "artifactName": "OpenSwarm-Setup-${arch}.${ext}",
-      "sign": "./build/sign-windows.js",
-      "signingHashAlgorithms": ["sha256"],
-      "signDlls": false
+      "signtoolOptions": {
+        "sign": "./build/sign-windows.js",
+        "signingHashAlgorithms": [
+          "sha256"
+        ]
+      }
+    },
+    "squirrelWindows": {
+      "iconUrl": "https://raw.githubusercontent.com/openswarm-ai/openswarm/main/electron/build/icon.ico"
     },
     "nsis": {
       "oneClick": true,
@@ -112,17 +190,12 @@
         ]
       },
       {
-        "from": "python-env",
-        "to": "python-env",
-        "filter": [
-          "**/*"
-        ]
-      },
-      {
         "from": "build-staging/router",
         "to": "router",
         "filter": [
-          "**/*"
+          "**/*",
+          "**/.*",
+          "**/.*/**"
         ]
       },
       {

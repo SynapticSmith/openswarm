@@ -10,10 +10,18 @@ export interface Skill {
   content: string;
   file_path: string;
   command: string;
-  // Set true for skills OpenSwarm ships with the platform (currently
-  // app_builder_skill). UI hides the delete button; backend DELETE
-  // returns 409. Content is still editable.
+  /** Platform-shipped skill; UI hides delete, backend DELETE returns 409. Content still editable. */
   built_in?: boolean;
+  /** Provenance for registry-installed skills (used for update detection). Empty for user-created skills. */
+  source?: string;
+  folder?: string;
+  version?: string;
+  /** Folder skill with files beyond SKILL.md; the detail page offers a file picker for those. */
+  has_supporting_files?: boolean;
+  /** Detail-page toggle: disabled skills stay installed but leave the agent's skill list. */
+  enabled?: boolean;
+  /** SKILL.md mtime (epoch seconds); the settings table's Last updated column. */
+  updated_at?: number;
 }
 
 interface SkillsState {

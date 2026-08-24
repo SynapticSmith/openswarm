@@ -1,79 +1,49 @@
-import React, { useState, useEffect, useRef, useCallback, startTransition, useMemo } from 'react';
-import { NavLink, Outlet, useNavigate, useLocation } from 'react-router-dom';
-import { openSettingsModal } from '@/shared/state/settingsSlice';
+import React, { useState, useEffect, useCallback, startTransition, useMemo } from 'react';
+import { Outlet, useNavigate, useLocation } from 'react-router-dom';
+import { openSettingsCard } from '@/shared/state/dashboardLayoutSlice';
+import { getLastInteractedBrowser, getKeepAliveBrowserIds, setLastInteractedBrowser, clearLastInteractedBrowser } from '@/shared/browserFocus';
+import { getWebview } from '@/shared/browserRegistry';
+import { applyBrowserZoom } from '@/shared/browserZoom';
 import Box from '@mui/material/Box';
-import ListItemButton from '@mui/material/ListItemButton';
-import ListItemIcon from '@mui/material/ListItemIcon';
-import ListItemText from '@mui/material/ListItemText';
+import { VoiceDictationProvider } from '@/shared/voice/VoiceDictationContext';
 import Typography from '@mui/material/Typography';
-import IconButton from '@mui/material/IconButton';
-import Tooltip from '@mui/material/Tooltip';
 import Collapse from '@mui/material/Collapse';
-import Button from '@mui/material/Button';
-import Snackbar from '@mui/material/Snackbar';
-import Alert from '@mui/material/Alert';
-import InputBase from '@mui/material/InputBase';
-import DashboardIcon from '@mui/icons-material/Dashboard';
-import PsychologyIcon from '@mui/icons-material/Psychology';
-import BuildIcon from '@mui/icons-material/Build';
-import TuneIcon from '@mui/icons-material/Tune';
-import ViewQuiltIcon from '@mui/icons-material/ViewQuilt';
-import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
-import AddIcon from '@mui/icons-material/Add';
-import SettingsIcon from '@mui/icons-material/Settings';
-import ExtensionIcon from '@mui/icons-material/Extension';
-import ViewSidebarOutlinedIcon from '@mui/icons-material/ViewSidebarOutlined';
-import ArrowBackOutlinedIcon from '@mui/icons-material/ArrowBackOutlined';
-import ArrowForwardOutlinedIcon from '@mui/icons-material/ArrowForwardOutlined';
-import RestartAltIcon from '@mui/icons-material/RestartAlt';
-import SystemUpdateAltIcon from '@mui/icons-material/SystemUpdateAlt';
-import CloseIcon from '@mui/icons-material/Close';
-import LinearProgress from '@mui/material/LinearProgress';
-import CircularProgress from '@mui/material/CircularProgress';
-// Settings is a global modal — lazy-load so its 2.3K LOC + Stripe / OAuth helpers
-// don't ship on first paint. Prefetched on idle so click-to-open feels instant.
-const Settings = React.lazy(() => import('@/app/pages/Settings/Settings'));
-import DynamicIsland from '@/app/components/DynamicIsland';
+import { Clock } from 'lucide-react';
+
+// Settings modal lazy-loaded so its 2.3K LOC + Stripe/OAuth helpers don't ship on first paint.
+import DynamicIsland from '@/app/components/overlays/DynamicIsland';
 import Dashboard from '@/app/pages/Dashboard/Dashboard';
 import DashboardHost from '@/app/components/Layout/DashboardHost';
 import { useLastDashboardId } from '@/shared/hooks/useLastDashboardId';
 import { useAppDispatch, useAppSelector } from '@/shared/hooks';
+import { hasModelConnected as selectHasModelConnected } from '@/app/components/Onboarding/steps/skipPredicates';
 import { shallowEqual } from 'react-redux';
-import { fetchDashboards, createDashboard, renameDashboard } from '@/shared/state/dashboardsSlice';
+import { fetchDashboards, createDashboard } from '@/shared/state/dashboardsSlice';
 import { setPendingFocusAgentId } from '@/shared/state/tempStateSlice';
-import { addBrowserCard, addBrowserTab } from '@/shared/state/dashboardLayoutSlice';
+import { addBrowserCard, addBrowserTab, cycleBrowserTab, reopenLastClosed, addViewCard, selectFullscreenCardId, setTiledCard, clearTiledCard, openWorkflowMonitor, openWorkflowsApp } from '@/shared/state/dashboardLayoutSlice';
+import { ackRun, runWorkflowNow } from '@/shared/state/workflowsSlice';
 import { setPendingBrowserUrl } from '@/shared/state/tempStateSlice';
 import { fetchOutputs } from '@/shared/state/outputsSlice';
-import { setInstalling } from '@/shared/state/updateSlice';
+import UpdateReadyPill from '@/app/components/Layout/UpdateReadyPill';
+import ReconnectingPill from '@/app/components/Layout/ReconnectingPill';
+import SafeModePill from '@/app/components/Layout/SafeModePill';
+import WhatsNewCard from '@/app/components/Layout/WhatsNewCard';
+import ShareRequestHost from '@/app/components/share/ShareRequestHost';
+import AppToolGrantHost from '@/app/components/apps/AppToolGrantHost';
+import CardContextMenu from '@/app/pages/Dashboard/desktop/CardContextMenu';
 import { findBrowserByWebContentsId } from '@/shared/browserRegistry';
-import { useClaudeTokens } from '@/shared/styles/ThemeContext';
-import { ErrorSlime } from '@/app/components/ErrorSlime';
-
-const SIDEBAR_MIN = 160;
-const SIDEBAR_MAX = 400;
-const SIDEBAR_DEFAULT = 220;
-const SIDEBAR_WIDTH_KEY = 'openswarm-sidebar-width';
-const UPDATE_DISMISS_KEY = 'openswarm-update-dismissed';
-
-const CUSTOMIZATION_ITEMS = [
-  { label: 'Skills', path: '/skills', icon: <PsychologyIcon />, onboarding: 'sidebar-skills' },
-  { label: 'Actions', path: '/actions', icon: <BuildIcon />, onboarding: 'sidebar-actions' },
-  { label: 'Modes', path: '/modes', icon: <TuneIcon />, onboarding: 'sidebar-modes' },
-];
-
-const CUSTOMIZATION_PATHS = new Set(CUSTOMIZATION_ITEMS.map((i) => i.path));
+import { byPreviewRecency } from '@/shared/previewOrder';
+import { useClaudeTokens, useThemeAccent, useThemeWash } from '@/shared/styles/ThemeContext';
+import SpacesStrip from '@/app/pages/Dashboard/desktop/SpacesStrip';
+import { washBackgroundLayers, washUnderlayColor, effectiveWashStops } from '@/shared/styles/washBackground';
+import { useGrainTileUrl } from '@/shared/styles/useGrainTileUrl';
+import { ErrorSlime } from '@/app/components/feedback/ErrorSlime';
 
 const AppShell: React.FC = () => {
   const c = useClaudeTokens();
   const dispatch = useAppDispatch();
   const navigateRaw = useNavigate();
-  // Wrap navigation in startTransition so React treats the route swap
-  // as non-urgent: the click handler returns immediately and paint
-  // happens before the heavy unmount-old-page / mount-new-page work
-  // runs. Eliminates the "click → wait → page appears" gap on slow
-  // routes (Actions, Apps, Skills) when the main thread is busy with
-  // agent streaming dispatches. Same call signature as useNavigate's
-  // return so existing call sites stay untouched.
+  // startTransition wrapper: route swap becomes non-urgent so click handler returns immediately; eliminates the "click, wait, page appears" gap on slow routes.
   const navigate = useMemo(() => {
     const fn = (...args: Parameters<typeof navigateRaw>) => {
       startTransition(() => {
@@ -83,35 +53,11 @@ const AppShell: React.FC = () => {
     return fn as typeof navigateRaw;
   }, [navigateRaw]);
   const location = useLocation();
-  const [dashboardsExpanded, setDashboardsExpanded] = useState(true);
-  const [appsExpanded, setAppsExpanded] = useState(true);
-  const [customizationExpanded, setCustomizationExpanded] = useState(true);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [renamingDashboardId, setRenamingDashboardId] = useState<string | null>(null);
-  const [renameValue, setRenameValue] = useState('');
-  const [sidebarWidth, setSidebarWidth] = useState(() => {
-    try {
-      const stored = localStorage.getItem(SIDEBAR_WIDTH_KEY);
-      if (stored) {
-        const w = Number(stored);
-        if (w >= SIDEBAR_MIN && w <= SIDEBAR_MAX) return w;
-      }
-    } catch {}
-    return SIDEBAR_DEFAULT;
-  });
-  const isResizing = useRef(false);
+  // React Router (HashRouter) stores a monotonic index in history state. location re-renders on every nav, by which point window.history.state.idx is updated.
+  // Desktop shell: the wallpaper canvas IS the home surface, so the sidebar starts docked away
+  // (left-edge hover peeks it; the pin toggle brings it back full-time).
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
 
-  const updateStatus = useAppSelector((state) => state.update.status);
-  const availableVersion = useAppSelector((state) => state.update.availableVersion);
-  const downloadPercent = useAppSelector((state) => state.update.downloadPercent);
-  const installing = useAppSelector((state) => state.update.installing);
-
-  const [dismissedVersion, setDismissedVersion] = useState<string | null>(() => {
-    try { return localStorage.getItem(UPDATE_DISMISS_KEY); } catch { return null; }
-  });
-  const [snackbarDismissed, setSnackbarDismissed] = useState(false);
-
-  // ---- Warning banner: no internet / no model connected ----
   const [isOnline, setIsOnline] = useState(navigator.onLine);
 
   useEffect(() => {
@@ -125,73 +71,86 @@ const AppShell: React.FC = () => {
     };
   }, []);
 
-  // Derive "any model connected" from the /agents/models response (already
-  // fetched into Redux at app start via Main.tsx and re-fetched by
-  // Settings.tsx after every subscription connect/disconnect). That endpoint
-  // intersects BUILTIN_MODELS with both the user's API keys AND 9Router's
-  // live connection state, so a non-empty byProvider means there's at least
-  // one usable model — regardless of whether it came from a typed API key
-  // or an OAuth subscription flow. This replaces the previous approach of
-  // polling /agents/subscriptions/status in an effect keyed to anthropicKey,
-  // which didn't refresh when a non-Anthropic subscription was connected.
-  const modelsByProvider = useAppSelector((s) => s.models.byProvider);
-  const modelsLoaded = useAppSelector((s) => s.models.loaded);
-  const hasModelConnected = Object.keys(modelsByProvider).length > 0;
-  // Don't flash the banner while the initial /agents/models fetch is in flight
-  const showWarningBanner = !isOnline || (modelsLoaded && !hasModelConnected);
+  const modelsLoaded = useAppSelector((s) => s.models.loaded && !s.models.failed);
+  // The models list is marked loaded even when its fetch fails, so it alone can't tell "no model" from "couldn't ask". Settings is where the user's own key/sub lives, so the banner waits for it.
+  const settingsKnown = useAppSelector((s) => s.settings.loaded);
+  // "Connected" = the user's OWN model (key/sub/pro/custom), NOT a non-empty /models list: the free-trial Haiku is always in that list now, so a byProvider-length check would falsely read as connected and hide the out-of-runs banner.
+  const hasModelConnected = useAppSelector(selectHasModelConnected);
+  // While onboarding owns the window, the floating sidebar (and its hover-peek strip) must not exist; both out-z the overlay.
+  const v3FlowActive = useAppSelector((st) => st.onboardingV3.flowActive);
+  // Arc/Zen fullscreen ground: ONE themed wash across the whole window (sidebar sits on it borderless,
+  // the content floats as a rounded card). Mirrors the DashboardCanvas wash formula.
+  const { accent: themeAccent, gradient: themeGradient } = useThemeAccent();
+  const { washOpacity: themeWashOpacity, grain: themeWashGrain } = useThemeWash();
+  const shellGrainUrl = useGrainTileUrl(themeWashGrain);
+  const fsWashStops = effectiveWashStops(themeGradient, themeAccent);
+  // During an active free trial the user CAN run things, so a red "no model connected" warning is misleading and discouraging (it sits right above the working starter chips). The trial flips connection_mode back to own_key the moment it's spent, so this banner returns then, landing the connect-a-model nudge after the win, not before it.
+  const freeTrialActive = useAppSelector((s) => {
+    const d = s.settings.data as any;
+    return !!(d && d.connection_mode === 'free-trial' && d.free_trial_token);
+  });
+  // Trial just ran dry (had an allotment, now 0, off the free lane): a quiet connect nudge, not the red error wall. Runs refill, so it's "for now".
+  const freeTrialSpent = useAppSelector((s) => {
+    const d = s.settings.data as any;
+    return !!(d && (d.free_trial_runs_limit ?? 0) > 0 && d.free_trial_remaining === 0 && d.connection_mode !== 'free-trial');
+  });
+  // Post-wow: on the free lane and already got value (spent >= 1 run); offer the unlimited path they likely already own while they're happy, not when they're blocked.
+  const freeTrialUsed = useAppSelector((s) => {
+    const d = s.settings.data as any;
+    if (!d || d.connection_mode !== 'free-trial' || !d.free_trial_token) return false;
+    const limit = d.free_trial_runs_limit ?? 0;
+    const remaining = d.free_trial_remaining ?? limit;
+    return limit > 0 && (limit - remaining) >= 1;
+  });
+  const freeTrialResetsAt = useAppSelector((s) => (s.settings.data as any)?.free_trial_resets_at ?? null);
+  // Coarse "~3h" / "~20m" label for when the rolling window refills; null when unknown or basically now. Static (not a ticking countdown) on purpose: a per-second timer is needless churn for a 5h window.
+  const refillLabel = React.useMemo(() => {
+    if (!freeTrialResetsAt) return null;
+    const secs = freeTrialResetsAt - Date.now() / 1000;
+    if (secs <= 90) return null;
+    const h = Math.floor(secs / 3600);
+    if (h >= 1) return `~${h}h`;
+    return `~${Math.max(1, Math.round(secs / 60))}m`;
+  }, [freeTrialResetsAt]);
 
-  const bannerDismissedForVersion = availableVersion != null && dismissedVersion === availableVersion;
-  const isUpdateActionable = updateStatus === 'available' || updateStatus === 'downloaded' || updateStatus === 'downloading';
+  // Paid (openswarm-pro) usage meter: same calm "you're near/at the cap, here's when it's back" pattern as the free-trial nudge, but the bar IS the message. Only fires in pro mode on real server-owned usage (requests_in_window/plan_limit), and only once near the cap, so it never clutters the normal flow. window_ends_at is unix MS (the trial's resets_at is seconds).
+  const proUsage = useAppSelector((s) => {
+    const d = s.settings.data as any;
+    if (!d || d.connection_mode !== 'openswarm-pro') return null;
+    const u = d.openswarm_usage_cached;
+    return u && u.plan_limit > 0 ? u : null;
+  }, shallowEqual);
+  const proPct = proUsage ? Math.min(1, proUsage.requests_in_window / proUsage.plan_limit) : 0;
+  const proMaxed = !!proUsage && proPct >= 1;
+  const showUsageNudge = isOnline && !!proUsage && proPct >= 0.8;
+  const usageResetLabel = React.useMemo(() => {
+    const endsAt = proUsage?.window_ends_at ?? 0;
+    if (!endsAt) return null;
+    const secs = (endsAt - Date.now()) / 1000;
+    if (secs <= 90) return null;
+    const h = Math.floor(secs / 3600);
+    return h >= 1 ? `~${h}h` : `~${Math.max(1, Math.round(secs / 60))}m`;
+  }, [proUsage]);
+  // Hold the banner until the boot free-trial mint settles, else a brand-new user sees it flash red for the ~1-3s the trial takes to arm. (Offline shows immediately, it's its own signal.)
+  const freeTrialArmSettled = useAppSelector((s) => s.settings.freeTrialArmSettled);
+  // The red wall is for genuine "no way to run" only; the free-trial states get the quiet nudge below.
+  const settingsSettled = useAppSelector((s) => s.settings.settled);
+  const backendUnreachable = settingsSettled && !settingsKnown;
+  const showWarningBanner = !isOnline || backendUnreachable || (settingsKnown && modelsLoaded && freeTrialArmSettled && !hasModelConnected && !freeTrialActive && !freeTrialSpent);
+  const [ftNudgeDismissed, setFtNudgeDismissed] = useState<boolean>(() => {
+    try { return localStorage.getItem('os_ft_nudge_dismissed') === '1'; } catch { return false; }
+  });
+  // Spent nudge hides the moment they connect a real model; the post-wow nudge only shows on the trial lane (so it already implies no own model) and is dismissible.
+  const showFreeTrialNudge = isOnline && settingsKnown && ((freeTrialSpent && !hasModelConnected) || (freeTrialUsed && !ftNudgeDismissed));
 
-  const showUpdateDot = (updateStatus === 'available' || updateStatus === 'downloaded') && !bannerDismissedForVersion;
-  const showUpdateBanner = isUpdateActionable && !bannerDismissedForVersion;
-  const showUpdateSnackbar = (updateStatus === 'available' || updateStatus === 'downloaded') && !bannerDismissedForVersion && !snackbarDismissed;
-
-  const handleDismissBanner = useCallback(() => {
-    if (availableVersion) {
-      try { localStorage.setItem(UPDATE_DISMISS_KEY, availableVersion); } catch {}
-      setDismissedVersion(availableVersion);
-    }
-  }, [availableVersion]);
-
-  const handleDownloadUpdate = useCallback(async () => {
-    try { await (window as any).openswarm?.downloadUpdate(); } catch {}
-  }, []);
-
-  const handleInstallUpdate = useCallback(() => {
-    if (installing) return;
-    dispatch(setInstalling());
-    (window as any).openswarm?.installUpdate();
-  }, [installing, dispatch]);
-
-  // Whole-dict subscriptions are deceptively expensive: `state.dashboards.items`
-  // and `state.outputs.items` are top-level dicts that get a NEW reference
-  // on any nested mutation (RTK/Immer behavior). With default referential
-  // equality, AppShell re-rendered on every dashboard rename, every output
-  // bump, every settings refresh that touched these slices, even though
-  // the dict CONTENTS were structurally identical from AppShell's POV.
-  // shallowEqual compares one level deep (key set + each value's identity),
-  // so AppShell now only re-renders on real structural changes.
+  // shallowEqual on top-level Immer dicts: nested mutations bump the dict reference, causing AppShell to re-render on every rename/output bump despite identical structure.
   const dashboardItems = useAppSelector(
     (state) => state.dashboards.items,
     shallowEqual,
   );
   const dashboardList = React.useMemo(
-    () => Object.values(dashboardItems).sort(
-      (a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime(),
-    ),
+    () => Object.values(dashboardItems).sort(byPreviewRecency),
     [dashboardItems],
-  );
-
-  const outputItems = useAppSelector(
-    (state) => state.outputs.items,
-    shallowEqual,
-  );
-  const appsList = React.useMemo(
-    () => Object.values(outputItems).sort(
-      (a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime(),
-    ),
-    [outputItems],
   );
 
   useEffect(() => {
@@ -199,13 +158,10 @@ const AppShell: React.FC = () => {
     dispatch(fetchOutputs());
   }, [dispatch]);
 
-  // Idle-prefetch the lazy Settings chunk so click-to-open is instant.
-  // requestIdleCallback waits until the browser is genuinely idle so we
-  // don't fight first-paint work for the network slot.
+  // Idle-prefetch the lazy Settings chunk so click-to-open is instant; requestIdleCallback avoids fighting first-paint.
   useEffect(() => {
     const ric = (window as any).requestIdleCallback || ((cb: () => void) => setTimeout(cb, 1500));
     const handle = ric(() => {
-      import('@/app/pages/Settings/Settings').catch(() => {});
     }, { timeout: 3000 });
     return () => {
       const cic = (window as any).cancelIdleCallback || clearTimeout;
@@ -213,13 +169,14 @@ const AppShell: React.FC = () => {
     };
   }, []);
 
-  const openUrlInBrowser = useCallback((url: string, webContentsId?: number) => {
+  const openUrlInBrowser = useCallback((url: string, webContentsId?: number, background?: boolean) => {
     const dashMatch = location.pathname.match(/^\/dashboard\/(.+)/);
     if (dashMatch) {
       if (webContentsId != null) {
         const browserId = findBrowserByWebContentsId(webContentsId);
         if (browserId) {
-          dispatch(addBrowserTab({ browserId, url, makeActive: true }));
+          // Middle-click / background-tab disposition: add the tab but don't steal focus from the current one, like a real browser.
+          dispatch(addBrowserTab({ browserId, url, makeActive: !background }));
           return;
         }
       }
@@ -228,7 +185,9 @@ const AppShell: React.FC = () => {
       dispatch(setPendingBrowserUrl(url));
       const lastId = (window as any).__openswarm_last_dashboard_id as string | undefined;
       const firstDashboard = dashboardList[0];
-      const targetId = lastId || firstDashboard?.id;
+      // Only navigate to lastId if it's a REAL dashboard: a stale localStorage id for a deleted dashboard used to route to /dashboard/<phantom>, which 404s and re-fires the layout wipe (drops your cards / breaks a drag).
+      const lastIsReal = !!lastId && dashboardList.some((d) => d.id === lastId);
+      const targetId = (lastIsReal ? lastId : undefined) || firstDashboard?.id;
       if (targetId) {
         navigate(`/dashboard/${targetId}`);
       } else {
@@ -273,22 +232,95 @@ const AppShell: React.FC = () => {
     if (!w.openswarm?.onWebviewNewWindow) return;
     let lastUrl = '';
     let lastTime = 0;
-    return w.openswarm.onWebviewNewWindow((url: string, webContentsId: number) => {
+    return w.openswarm.onWebviewNewWindow((url: string, webContentsId: number, disposition?: string) => {
       const now = Date.now();
       if (url === lastUrl && now - lastTime < 1000) return;
       lastUrl = url;
       lastTime = now;
-      openUrlInBrowser(url, webContentsId);
+      openUrlInBrowser(url, webContentsId, disposition === 'background-tab');
     });
   }, [openUrlInBrowser]);
 
+  // Track the browser card the user last touched. Chrome clicks land on this document; a webview PAGE click can't reach it, so BrowserCard reports those via the app-clicked IPC. Clearing on any non-browser-card click is what makes Ctrl+R fall back to reloading the app.
   useEffect(() => {
-    try { localStorage.setItem(SIDEBAR_WIDTH_KEY, String(sidebarWidth)); } catch {}
-  }, [sidebarWidth]);
+    const onPointerDown = (e: PointerEvent) => {
+      const card = (e.target as HTMLElement | null)?.closest?.('[data-select-type="browser-card"]') as HTMLElement | null;
+      if (card) setLastInteractedBrowser(card.getAttribute('data-select-id') || '');
+      else clearLastInteractedBrowser();
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+  }, []);
 
-  // Native notification click handler. The notification helper fires a
-  // window event with the session id + dashboard id; bring the user back
-  // to that dashboard and queue a card focus.
+  // Cmd/Ctrl+R: main neutralizes the default-menu reload and hands us the decision. Reload the browser you're in or last used IN PLACE (keeps its login); only when no browser is open at all fall back to a full app reload, since reloading the renderer destroys every webview and wipes its session. To deliberately reload OpenSwarm itself, use View > Reload.
+  useEffect(() => {
+    const w = window as any;
+    if (!w.openswarm?.onReloadShortcut) return;
+    return w.openswarm.onReloadShortcut(() => {
+      for (const id of [getLastInteractedBrowser(), ...getKeepAliveBrowserIds()]) {
+        const wv = id ? getWebview(id) : undefined;
+        if (wv) { try { wv.reload(); return; } catch (_e) { /* torn-down webview; try the next */ } }
+      }
+      window.location.reload();
+    });
+  }, []);
+
+  // A click or an action button on the OS notification a finished workflow posted. Every outcome lands on something real; an unwired button on a notification is worse than no button.
+  useEffect(() => {
+    const bridge = window.openswarm;
+    if (!bridge?.onNotificationAction) return;
+    return bridge.onNotificationAction(({ outcome, runId, workflowId }) => {
+      if (!workflowId) return;
+      switch (outcome) {
+        case 'open': dispatch(openWorkflowMonitor({ workflowId, runId })); break;
+        case 'ack': if (runId) dispatch(ackRun(runId)); break;
+        case 'rerun': dispatch(runWorkflowNow(workflowId)); break;
+        case 'edit': dispatch(openWorkflowsApp({ workflowId })); break;
+      }
+    });
+  }, [dispatch]);
+
+  // Zoom / find / tab-cycle from a focused browser GUEST (keydowns inside a webview can't reach this document, so main forwards them with the guest's id). Targets that exact browser; the host-focused counterparts live in the keydown below + useCanvasControls (zoom).
+  useEffect(() => {
+    const w = window as any;
+    if (!w.openswarm?.onBrowserShortcut) return;
+    return w.openswarm.onBrowserShortcut((payload: { action: string; webContentsId: number }) => {
+      // Reopen-last-closed is global (no target browser), so handle it before the per-browser id guard.
+      if (payload.action === 'reopen-closed') { dispatch(reopenLastClosed()); return; }
+      if (payload.action === 'new-agent') { window.dispatchEvent(new CustomEvent('openswarm:new-agent')); return; }
+      const id = findBrowserByWebContentsId(payload.webContentsId) ?? getLastInteractedBrowser();
+      if (!id) return;
+      switch (payload.action) {
+        case 'zoom-in': applyBrowserZoom(id, 1); break;
+        case 'zoom-out': applyBrowserZoom(id, -1); break;
+        case 'zoom-reset': applyBrowserZoom(id, 0); break;
+        case 'find': window.dispatchEvent(new CustomEvent('openswarm:browser-find', { detail: { browserId: id } })); break;
+        case 'tab-next': dispatch(cycleBrowserTab({ browserId: id, dir: 1 })); break;
+        case 'tab-prev': dispatch(cycleBrowserTab({ browserId: id, dir: -1 })); break;
+      }
+    });
+  }, [dispatch]);
+
+  // Host-focused Ctrl/Cmd+F (find) and Ctrl+Tab (cycle) when a browser is the last thing you touched. Zoom keys aren't here: they share the +/-/0 keys with canvas zoom, so useCanvasControls owns that branch.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const id = getLastInteractedBrowser();
+      // Require a LIVE webview: a stale id (its card was closed) means no browser is focused, so let the canvas shortcuts (e.g. card-search Cmd+F) handle the key instead.
+      if (!id || !getWebview(id)) return;
+      const t = e.target as HTMLElement | null;
+      const typing = t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || !!t?.isContentEditable;
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && (e.key || '').toLowerCase() === 'f' && !typing) {
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent('openswarm:browser-find', { detail: { browserId: id } }));
+      } else if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Tab') {
+        e.preventDefault();
+        dispatch(cycleBrowserTab({ browserId: id, dir: e.shiftKey ? -1 : 1 }));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [dispatch]);
+
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent).detail || {};
@@ -303,204 +335,134 @@ const AppShell: React.FC = () => {
     return () => window.removeEventListener('openswarm:notification-click', handler as EventListener);
   }, [navigate, dispatch]);
 
-  const handleResizeStart = useCallback((e: React.MouseEvent) => {
-    e.preventDefault();
-    isResizing.current = true;
-    document.body.style.cursor = 'col-resize';
-    document.body.style.userSelect = 'none';
-
-    const onMouseMove = (ev: MouseEvent) => {
-      if (!isResizing.current) return;
-      setSidebarWidth(Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, ev.clientX)));
-    };
-
-    const onMouseUp = () => {
-      isResizing.current = false;
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
-      document.removeEventListener('mousemove', onMouseMove);
-      document.removeEventListener('mouseup', onMouseUp);
-    };
-
-    document.addEventListener('mousemove', onMouseMove);
-    document.addEventListener('mouseup', onMouseUp);
-  }, []);
-
-  const handleResizeDoubleClick = useCallback(() => {
-    setSidebarWidth(SIDEBAR_DEFAULT);
-  }, []);
-
   const isDashboardRoute = location.pathname === '/' || location.pathname.startsWith('/dashboard/');
   const isDashboardViewActive = location.pathname.startsWith('/dashboard/');
-  const isAppsRoute = location.pathname === '/apps' || location.pathname.startsWith('/apps/');
-  const isCustomizationRoute = location.pathname === '/customization' || CUSTOMIZATION_PATHS.has(location.pathname);
+  // macOS full screen: a fullscreen-tiled card owns the window, so every shell chrome piece hides. Gated on the dashboard view so navigating away restores the chrome even mid-fullscreen.
+  const fullscreenCardId = useAppSelector(selectFullscreenCardId);
+  // Zen compact mode: the sidebar is the only chrome now, so whenever it's "away" (user collapsed it,
+  // OR a fullscreen card hides everything) a left-edge hover floats it back in as an overlay.
+  const fsActive = !!fullscreenCardId && isDashboardViewActive;
+  // Arc: the sidebar toggle PINS the sidebar open inside fullscreen (docked, card shrinks beside it);
+  // unpinned fullscreen keeps the hover-peek overlay.
+  const [fsSidebarPinned, setFsSidebarPinned] = useState(false);
+  const sidebarAway = (sidebarCollapsed || (fsActive && !fsSidebarPinned)) && isDashboardViewActive;
+  // The dashboard canvas paints the identical wash and grain over everything but a 6px frame of
+  // shell, so painting them here too just buys a second full-window texture for the compositor to
+  // evict. Skip it while the canvas is up; on every other route the shell is the only painter.
+  const shellWashLayers = React.useMemo(
+    () => (fsWashStops
+      ? washBackgroundLayers(fsWashStops, themeWashOpacity, c.bg.page, isDashboardViewActive ? null : shellGrainUrl)
+      : null),
+    [fsWashStops, themeWashOpacity, c.bg.page, shellGrainUrl, isDashboardViewActive]);
+  // When the sidebar docks away, the canvas runs flush to the window's left edge, so the floating
+  // dashboard header would sit right under the macOS traffic lights. Publish an inset the header reads
+  // (only on macOS, where the lights exist) so it clears them; the sidebar carries its own clearance.
+  useEffect(() => {
+    const isMac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform);
+    const root = document.documentElement;
+    if (sidebarAway && isMac) root.style.setProperty('--osw-header-inset', '80px');
+    else root.style.removeProperty('--osw-header-inset');
+    return () => { root.style.removeProperty('--osw-header-inset'); };
+  }, [sidebarAway]);
+  // Hand the boot paint back. index.html puts the wash gradient on <html> so a reload never flashes
+  // white, but nothing ever took it off: it stayed for the whole session as a full-window,
+  // background-attachment:fixed root layer that the shell already paints over. That is a permanently
+  // resident evictable texture bought for the first frame only, and evicting it is what shows the
+  // hard-edged band. The shell covers the viewport by the time this runs, so a flat colour is all the
+  // backdrop that is left to want.
+  useEffect(() => {
+    document.documentElement.style.background = c.bg.page;
+  }, [c.bg.page]);
+  // Global text-size ratio (Settings > Interface). Scaling the root font-size scales every rem-based
+  // size in one shot, so type grows or shrinks together with no layout breakage. Clamped to a sane band
+  // so a corrupt value can never wreck the whole UI.
+  const uiFontScale = useAppSelector((s) => s.settings.data.ui_font_scale ?? 1);
+  useEffect(() => {
+    const clamped = Math.min(1.4, Math.max(0.8, uiFontScale || 1));
+    document.documentElement.style.fontSize = `${Math.round(clamped * 100)}%`;
+  }, [uiFontScale]);
+  // When the sidebar is docked, the macOS traffic lights sit over its top strip, which is a window
+  // drag region that swallows mousemove, so the canvas hover-reveal can never fire there. Broadcast
+  // "chrome docked" so the canvas keeps the native lights visible while the sidebar is open (they only
+  // hide-until-hover in the immersive collapsed/fullscreen state). detail.docked = sidebar is present.
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('openswarm:chrome-docked', { detail: { docked: !sidebarAway } }));
+  }, [sidebarAway]);
+  // Fullscreen still hides the top-center island anchor + banners; the sidebar floats in on peek.
+  const fsHideChrome = fsActive;
+  const isAppsRoute = false;  // /apps route removed; app cards live on the dashboard now.
   const activeDashboardId = location.pathname.startsWith('/dashboard/')
     ? location.pathname.split('/dashboard/')[1]
     : null;
 
-  // Sticky last-visited dashboard id — survives navigation away from /dashboard/:id
-  // so the Dashboard component can stay mounted with stable props.
+  // Flip to the previous/next dashboard, clamped at the ends (no surprise wrap). Shared by the sidebar
+  // swipe and the Cmd/Ctrl+Alt+arrow keyboard path.
+  const switchDashboard = useCallback((dir: -1 | 1) => {
+    if (dashboardList.length < 2) return;
+    const idx = dashboardList.findIndex((d) => d.id === activeDashboardId);
+    if (idx < 0) return;
+    const next = Math.min(dashboardList.length - 1, Math.max(0, idx + dir));
+    if (next !== idx) navigate(`/dashboard/${dashboardList[next].id}`);
+  }, [dashboardList, activeDashboardId, navigate]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || !e.altKey || e.shiftKey) return;
+      if (e.key === 'ArrowLeft') { e.preventDefault(); switchDashboard(-1); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); switchDashboard(1); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [switchDashboard]);
+
   const [lastDashboardId, setLastDashboardId] = useLastDashboardId();
-  const activeAppId = location.pathname.startsWith('/apps/')
-    ? location.pathname.split('/apps/')[1]
-    : null;
-
-  const handleDashboardsClick = () => {
-    if (isDashboardRoute && location.pathname === '/') {
-      setDashboardsExpanded((prev) => !prev);
-    } else {
-      navigate('/');
-      setDashboardsExpanded(true);
+  // Apps no longer have a full-page editor; clicking one in the sidebar drops (or focuses) its live card on the current dashboard. Fold-in of the old App Builder. While a card is fullscreen the click SWAPS the pinned card to this app (Arc: the sidebar switches what fills the screen), otherwise the new card would land invisibly behind it.
+  const navigateToApp = useCallback((id: string) => {
+    dispatch(addViewCard({ outputId: id }));
+    if (fullscreenCardId) {
+      if (fullscreenCardId !== id) dispatch(clearTiledCard(fullscreenCardId));
+      dispatch(setTiledCard({ cardId: id, zone: 'fullscreen' }));
+      return;
     }
-  };
-
-  const handleDashboardItemClick = (dashboardId: string) => {
-    if (renamingDashboardId === dashboardId) return;
-    navigate(`/dashboard/${dashboardId}`);
-  };
-
-  const handleStartDashboardRename = (id: string, currentName: string) => {
-    setRenamingDashboardId(id);
-    setRenameValue(currentName);
-  };
-
-  const handleDashboardRenameSubmit = (id: string) => {
-    const trimmed = renameValue.trim();
-    const previousName = dashboardItems[id]?.name;
-    if (trimmed && trimmed !== previousName) {
-      dispatch(renameDashboard({ id, name: trimmed, previousName }));
+    if (lastDashboardId && location.pathname !== `/dashboard/${lastDashboardId}`) {
+      navigate(`/dashboard/${lastDashboardId}`);
     }
-    setRenamingDashboardId(null);
-  };
+  }, [dispatch, navigate, lastDashboardId, location.pathname, fullscreenCardId]);
 
-  const handleCreateDashboard = async (e: React.MouseEvent) => {
-    e.stopPropagation();
-    const result = await dispatch(createDashboard('Untitled Dashboard'));
-    if (createDashboard.fulfilled.match(result)) {
-      navigate(`/dashboard/${result.payload.id}`);
-    }
-  };
-
-  const handleAppsClick = () => {
-    if (isAppsRoute && location.pathname === '/apps') {
-      setAppsExpanded((prev) => !prev);
-    } else {
-      navigate('/apps');
-      setAppsExpanded(true);
-    }
-  };
-
-  const handleCreateApp = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    navigate('/apps/new');
-  };
 
   return (
-    <Box sx={{ display: 'flex', flexDirection: 'column', height: '100vh', bgcolor: c.bg.page }}>
-      {/* Draggable title bar */}
+    <Box sx={{
+      display: 'flex', flexDirection: 'column', height: '100vh', bgcolor: c.bg.secondary,
+      // Identical rendering to the canvas wash (opaque pre-blend + the same baked grain tile), so any
+      // sliver of shell peeking past the viewport reads as continuous texture, never a tint/grain seam.
+      ...(fsWashStops ? {
+        backgroundColor: washUnderlayColor(fsWashStops, themeWashOpacity, c.bg.page),
+        ...(shellWashLayers ? {
+          backgroundImage: shellWashLayers.image,
+          backgroundSize: shellWashLayers.size,
+          backgroundRepeat: shellWashLayers.repeat,
+        } : {}),
+      } : {}),
+    }}>
+      {/* Sidebar retired: dashboards switch via the macOS-Spaces top strip; a slim band below the
+          spaces hot zone keeps the frameless window draggable (the sidebar's drag strip is gone). */}
+      {isDashboardViewActive && !v3FlowActive && <SpacesStrip />}
+      <Box sx={{ position: 'fixed', top: 3, left: 260, right: 0, height: 22, zIndex: 5, WebkitAppRegion: 'drag' }} />
+      {/* Top bar dropped (Arc/Zen): a zero-height anchor left only to float the agent-activity island at top-center; the island renders nothing when idle. */}
       <Box
         sx={{
-          height: 38,
+          height: 0,
           flexShrink: 0,
-          bgcolor: c.bg.secondary,
-          borderBottom: `0.5px solid ${c.border.medium}`,
-          display: 'flex',
-          alignItems: 'center',
           position: 'relative',
           overflow: 'visible',
-          WebkitAppRegion: 'drag',
-          userSelect: 'none',
-          pl: '78px',
-          gap: 0.25,
+          zIndex: 10,
+          display: fsHideChrome ? 'none' : 'block',
         }}
       >
-        <Tooltip title={sidebarCollapsed ? 'Show sidebar' : 'Hide sidebar'}>
-          <IconButton
-            size="small"
-            onClick={() => setSidebarCollapsed((prev) => !prev)}
-            // Onboarding handle — the runtime reads aria-expanded to
-            // detect a collapsed sidebar and walks the user through
-            // clicking this toggle before targeting any sidebar-* item,
-            // mirroring the customization-collapse preflight.
-            data-onboarding="sidebar-toggle"
-            aria-expanded={!sidebarCollapsed}
-            sx={{
-              WebkitAppRegion: 'no-drag',
-              color: c.text.tertiary,
-              p: 0.5,
-              borderRadius: 1,
-              '&:hover': { color: c.text.secondary, bgcolor: `${c.text.tertiary}14` },
-            }}
-          >
-            <ViewSidebarOutlinedIcon sx={{ fontSize: 18 }} />
-          </IconButton>
-        </Tooltip>
-        <Tooltip title="Back">
-          <IconButton
-            size="small"
-            onClick={() => navigate(-1)}
-            sx={{
-              WebkitAppRegion: 'no-drag',
-              color: c.text.tertiary,
-              p: 0.5,
-              borderRadius: 1,
-              '&:hover': { color: c.text.secondary, bgcolor: `${c.text.tertiary}14` },
-            }}
-          >
-            <ArrowBackOutlinedIcon sx={{ fontSize: 18 }} />
-          </IconButton>
-        </Tooltip>
-        <Tooltip title="Forward">
-          <IconButton
-            size="small"
-            onClick={() => navigate(1)}
-            sx={{
-              WebkitAppRegion: 'no-drag',
-              color: c.text.tertiary,
-              p: 0.5,
-              borderRadius: 1,
-              '&:hover': { color: c.text.secondary, bgcolor: `${c.text.tertiary}14` },
-            }}
-          >
-            <ArrowForwardOutlinedIcon sx={{ fontSize: 18 }} />
-          </IconButton>
-        </Tooltip>
-
         <DynamicIsland />
-
-        <Box sx={{ flex: 1 }} />
-
-        <Box
-          sx={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 0.75,
-            pr: 1.5,
-            WebkitAppRegion: 'no-drag',
-          }}
-        >
-          <Box
-            component="img"
-            src="./logo.png"
-            alt="OpenSwarm"
-            sx={{ width: 16, height: 16, borderRadius: 0.5, opacity: 0.6 }}
-          />
-          <Typography
-            sx={{
-              color: c.text.tertiary,
-              fontSize: '0.72rem',
-              fontWeight: 500,
-              letterSpacing: 0.3,
-              lineHeight: 1,
-            }}
-          >
-            OpenSwarm
-          </Typography>
-        </Box>
       </Box>
 
-      {/* Warning banner: no internet or no model connected */}
-      <Collapse in={showWarningBanner} timeout={350} unmountOnExit>
+      <Collapse in={showWarningBanner && !fsHideChrome} timeout={350} unmountOnExit>
         <Box
           sx={{
             display: 'flex',
@@ -519,15 +481,17 @@ const AppShell: React.FC = () => {
           }}
         >
           <ErrorSlime size={22} />
-          <Typography sx={{ fontSize: '0.78rem', color: '#ef4444', flex: 1, fontWeight: 500, letterSpacing: '0.01em' }}>
+          <Typography sx={{ fontSize: '0.875rem', color: '#ef4444', flex: 1, fontWeight: 500, letterSpacing: '0.01em' }}>
             {!isOnline
-              ? 'No internet connection — agents cannot reach AI models or external services'
+              ? 'No internet connection; agents cannot reach AI models or external services'
+              : backendUnreachable
+              ? 'Cannot reach the OpenSwarm backend; your settings and agents are unavailable until it comes back'
               : (
                 <>
-                  No AI model connected —{' '}
+                  No AI model connected.{' '}
                   <Box
                     component="span"
-                    onClick={() => dispatch(openSettingsModal('models'))}
+                    onClick={() => dispatch(openSettingsCard({ tab: 'models' }))}
                     sx={{
                       textDecoration: 'underline',
                       cursor: 'pointer',
@@ -545,706 +509,115 @@ const AppShell: React.FC = () => {
         </Box>
       </Collapse>
 
-      {showUpdateBanner && (
-        <Box
-          sx={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 1.5,
-            px: 2,
-            py: 0.5,
-            bgcolor: `${c.accent.primary}14`,
-            borderBottom: `1px solid ${c.accent.primary}30`,
-            flexShrink: 0,
-          }}
-        >
-          <SystemUpdateAltIcon sx={{ fontSize: 16, color: c.accent.primary, flexShrink: 0 }} />
-          <Typography sx={{ fontSize: '0.8rem', color: c.text.secondary, flex: 1, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-            {updateStatus === 'available' && `OpenSwarm ${availableVersion} is available`}
-            {updateStatus === 'downloading' && `Downloading OpenSwarm ${availableVersion}…`}
-            {updateStatus === 'downloaded' && `OpenSwarm ${availableVersion} will install when you quit`}
+      <Collapse in={showFreeTrialNudge && !fsHideChrome} timeout={300} unmountOnExit>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, px: 2, py: 0.5, flexShrink: 0 }}>
+          <Typography sx={{ fontSize: '0.8125rem', color: c.text.secondary, flex: 1, letterSpacing: '0.01em' }}>
+            {freeTrialSpent
+              ? (refillLabel ? `Out of free runs, fresh ones in ${refillLabel}. ` : "You're out of free runs for now. ")
+              : "Nice, you're rolling. "}
+            <Box
+              component="span"
+              onClick={() => dispatch(openSettingsCard({ tab: 'models' }))}
+              sx={{ color: c.accent.primary, cursor: 'pointer', '&:hover': { textDecoration: 'underline' } }}
+            >
+              Connect the Claude or ChatGPT you already have
+            </Box>
+            {freeTrialSpent ? '.' : ' to keep going unlimited.'}
           </Typography>
-          {updateStatus === 'downloading' && (
-            <LinearProgress
-              variant="determinate"
-              value={downloadPercent}
-              sx={{
-                width: 120,
-                height: 3,
-                flexShrink: 0,
-                borderRadius: 2,
-                bgcolor: `${c.accent.primary}20`,
-                '& .MuiLinearProgress-bar': { bgcolor: c.accent.primary, borderRadius: 2 },
-              }}
-            />
-          )}
-          {updateStatus === 'downloading' && (
-            <Typography sx={{ fontSize: '0.72rem', color: c.text.tertiary, flexShrink: 0 }}>
-              {Math.round(downloadPercent)}%
-            </Typography>
-          )}
-          {updateStatus === 'available' && (
-            <Button
-              size="small"
-              variant="contained"
-              onClick={handleDownloadUpdate}
-              sx={{
-                bgcolor: c.accent.primary,
-                '&:hover': { bgcolor: c.accent.pressed },
-                textTransform: 'none',
-                fontSize: '0.75rem',
-                fontWeight: 600,
-                borderRadius: 1.5,
-                minWidth: 'auto',
-                py: 0.25,
-                px: 1.5,
-                lineHeight: 1.5,
-                flexShrink: 0,
-              }}
+          {!freeTrialSpent && (
+            <Box
+              role="button"
+              aria-label="Dismiss"
+              onClick={() => { try { localStorage.setItem('os_ft_nudge_dismissed', '1'); } catch {} setFtNudgeDismissed(true); }}
+              sx={{ color: c.text.muted, cursor: 'pointer', fontSize: '1rem', lineHeight: 1, px: 0.5, '&:hover': { color: c.text.secondary } }}
             >
-              Download
-            </Button>
+              ×
+            </Box>
           )}
-          {updateStatus === 'downloaded' && (
-            <Button
-              size="small"
-              variant="contained"
-              onClick={handleInstallUpdate}
-              disabled={installing}
-              startIcon={installing ? <CircularProgress size={12} sx={{ color: '#fff' }} /> : undefined}
-              sx={{
-                bgcolor: c.accent.primary,
-                '&:hover': { bgcolor: c.accent.pressed },
-                '&.Mui-disabled': { bgcolor: c.accent.primary, color: '#fff', opacity: 0.7 },
-                textTransform: 'none',
-                fontSize: '0.75rem',
-                fontWeight: 600,
-                borderRadius: 1.5,
-                minWidth: 'auto',
-                py: 0.25,
-                px: 1.5,
-                lineHeight: 1.5,
-                flexShrink: 0,
-              }}
-            >
-              {installing ? 'Restarting…' : 'Restart & Update'}
-            </Button>
-          )}
-          <IconButton
-            size="small"
-            onClick={handleDismissBanner}
-            sx={{ color: c.text.tertiary, p: 0.25, flexShrink: 0, '&:hover': { color: c.text.secondary } }}
-          >
-            <CloseIcon sx={{ fontSize: 14 }} />
-          </IconButton>
         </Box>
-      )}
+      </Collapse>
+
+      <Collapse in={showUsageNudge && !fsHideChrome} timeout={300} unmountOnExit>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, px: 2, py: 0.5, flexShrink: 0 }}>
+          {/* the bar is the message: how full your Pro window is. calm accent, never red. */}
+          <Box sx={{ width: 132, height: 5, borderRadius: 3, bgcolor: c.border.medium, overflow: 'hidden', flexShrink: 0 }}>
+            <Box sx={{ width: `${Math.round(proPct * 100)}%`, height: '100%', bgcolor: c.accent.primary, transition: 'width 0.3s ease' }} />
+          </Box>
+          {usageResetLabel && (
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.4, color: c.text.secondary }}>
+              <Clock size={12} style={{ flexShrink: 0 }} />
+              <Typography sx={{ fontSize: '0.8125rem', letterSpacing: '0.01em' }}>{usageResetLabel}</Typography>
+            </Box>
+          )}
+          {proMaxed && (
+            <Box
+              component="span"
+              onClick={() => dispatch(openSettingsCard({ tab: 'models' }))}
+              sx={{ color: c.accent.primary, cursor: 'pointer', fontSize: '0.8125rem', '&:hover': { textDecoration: 'underline' } }}
+            >
+              Upgrade
+            </Box>
+          )}
+        </Box>
+      </Collapse>
+
+      {!fsHideChrome && <UpdateReadyPill />}
+      {/* Deliberately NOT behind fsHideChrome: a dead backend must be visible even in fullscreen, or the app reads as frozen (ENG-242). */}
+      <ReconnectingPill />
+      {!fsHideChrome && <SafeModePill />}
 
       <Box sx={{ display: 'flex', flex: 1, minHeight: 0 }}>
-      {!sidebarCollapsed && (
-      <>
-      <Box
-        sx={{
-          width: sidebarWidth,
-          flexShrink: 0,
-          bgcolor: c.bg.secondary,
-          display: 'flex',
-          flexDirection: 'column',
-        }}
-      >
-        <Box sx={{ flex: 1, overflow: 'auto', pt: 0.5, '&::-webkit-scrollbar': { width: 0 } }}>
-          {/* Dashboards section */}
-          <Box sx={{ px: 1, mb: 0.25 }}>
-            <ListItemButton
-              onClick={handleDashboardsClick}
-              data-onboarding="sidebar-dashboards"
-              // Expose expanded state so the onboarding runtime can
-              // skip the sidebar-click step when the section is already
-              // open (clicking it again would collapse it — opposite
-              // of what we want). Read via element.dataset.expanded /
-              // aria-expanded in the runtime guard.
-              data-expanded={dashboardsExpanded ? 'true' : 'false'}
-              aria-expanded={dashboardsExpanded}
-              sx={{
-                borderRadius: 1.5,
-                py: 0.6,
-                px: 1.25,
-                bgcolor: isDashboardRoute ? `${c.accent.primary}12` : 'transparent',
-                '&:hover': { bgcolor: isDashboardRoute ? `${c.accent.primary}18` : `${c.text.tertiary}0A` },
-                transition: 'background-color 0.15s',
-              }}
-            >
-              <ListItemIcon sx={{ color: isDashboardRoute ? c.accent.primary : c.text.tertiary, minWidth: 32 }}>
-                <DashboardIcon sx={{ fontSize: 20 }} />
-              </ListItemIcon>
-              <ListItemText
-                primary="Dashboards"
-                sx={{
-                  '& .MuiListItemText-primary': {
-                    color: isDashboardRoute ? c.text.primary : c.text.muted,
-                    fontSize: '0.82rem',
-                    fontWeight: isDashboardRoute ? 600 : 400,
-                  },
-                }}
-              />
-              <Tooltip title="New dashboard" placement="right">
-                <IconButton
-                  size="small"
-                  onClick={handleCreateDashboard}
-                  sx={{
-                    color: c.text.ghost,
-                    p: 0.25,
-                    mr: 0.25,
-                    borderRadius: 1,
-                    '&:hover': { color: c.accent.primary, bgcolor: `${c.accent.primary}14` },
-                  }}
-                >
-                  <AddIcon sx={{ fontSize: 15 }} />
-                </IconButton>
-              </Tooltip>
-              {dashboardList.length > 0 && (
-                <ExpandMoreIcon
-                  sx={{
-                    color: c.text.ghost,
-                    fontSize: 16,
-                    transition: 'transform 0.2s',
-                    transform: dashboardsExpanded ? 'rotate(180deg)' : 'rotate(0deg)',
-                  }}
-                />
-              )}
-            </ListItemButton>
+      {/* Sidebar excised: dashboards live in the Spaces strip (hover the top edge; right-click a tile for rename/duplicate/delete). */}
 
-            <Collapse in={dashboardsExpanded && dashboardList.length > 0} timeout={200}>
-              <Box
-                sx={{
-                  ml: 2,
-                  mt: 0.25,
-                  mb: 0.5,
-                  borderLeft: `1px solid ${c.border.medium}`,
-                  maxHeight: 240,
-                  overflow: 'auto',
-                  '&::-webkit-scrollbar': { width: 3 },
-                  '&::-webkit-scrollbar-track': { background: 'transparent' },
-                  '&::-webkit-scrollbar-thumb': { background: c.border.medium, borderRadius: 4 },
-                  scrollbarWidth: 'thin',
-                  scrollbarColor: `${c.border.medium} transparent`,
-                }}
-              >
-                {dashboardList.map((entry, idx) => {
-                  const isActive = activeDashboardId === entry.id;
-                  const isRenaming = renamingDashboardId === entry.id;
-                  return (
-                    <Box
-                      key={entry.id}
-                      // Onboarding targets: every row carries a stable id so
-                      // the AC can point at a specific dashboard, plus the
-                      // first row gets a generic "first" alias so the AC
-                      // can teach "click into a dashboard" without knowing
-                      // any specific id.
-                      data-onboarding={
-                        idx === 0 ? 'dashboard-row-first' : `dashboard-row-${entry.id}`
-                      }
-                      onClick={() => handleDashboardItemClick(entry.id)}
-                      sx={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 0.75,
-                        pl: 1.25,
-                        pr: 1,
-                        py: isRenaming ? 0.25 : 0.5,
-                        ml: '-0.5px',
-                        cursor: isRenaming ? 'default' : 'pointer',
-                        borderLeft: isActive ? `1.5px solid ${c.accent.primary}` : '1.5px solid transparent',
-                        bgcolor: isActive ? `${c.accent.primary}0C` : 'transparent',
-                        '&:hover': { bgcolor: `${c.text.tertiary}0A` },
-                        transition: 'background-color 0.12s, border-color 0.12s',
-                      }}
-                    >
-                      {isRenaming ? (
-                        <InputBase
-                          autoFocus
-                          value={renameValue}
-                          onChange={(e) => setRenameValue(e.target.value)}
-                          onBlur={() => handleDashboardRenameSubmit(entry.id)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') handleDashboardRenameSubmit(entry.id);
-                            if (e.key === 'Escape') setRenamingDashboardId(null);
-                          }}
-                          onClick={(e) => e.stopPropagation()}
-                          onFocus={(e) => e.target.select()}
-                          sx={{
-                            flex: 1,
-                            minWidth: 0,
-                            fontSize: '0.78rem',
-                            fontWeight: isActive ? 500 : 400,
-                            color: isActive ? c.text.secondary : c.text.ghost,
-                            py: 0,
-                            px: 0.5,
-                            borderRadius: 0.75,
-                            border: `1px solid ${c.accent.primary}80`,
-                            bgcolor: `${c.bg.page}`,
-                            '& input': {
-                              padding: '1px 0',
-                            },
-                          }}
-                        />
-                      ) : (
-                        <Typography
-                          onDoubleClick={(e) => {
-                            e.stopPropagation();
-                            handleStartDashboardRename(entry.id, entry.name);
-                          }}
-                          sx={{
-                            color: isActive ? c.text.secondary : c.text.ghost,
-                            fontSize: '0.78rem',
-                            fontWeight: isActive ? 500 : 400,
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                            flex: 1,
-                            minWidth: 0,
-                          }}
-                        >
-                          {entry.name}
-                        </Typography>
-                      )}
-                    </Box>
-                  );
-                })}
-              </Box>
-            </Collapse>
-          </Box>
-
-          {/* Divider */}
-          <Box sx={{ mx: 1.5, my: 0.5, borderTop: `0.5px solid ${c.border.subtle}` }} />
-
-          {/* Customization section */}
-          <Box sx={{ px: 1, mb: 0.25 }}>
-            <ListItemButton
-              onClick={() => {
-                if (isCustomizationRoute) {
-                  setCustomizationExpanded((prev) => !prev);
-                } else {
-                  navigate('/customization');
-                  setCustomizationExpanded(true);
-                }
-              }}
-              data-onboarding="sidebar-customization"
-              data-expanded={customizationExpanded ? 'true' : 'false'}
-              aria-expanded={customizationExpanded}
-              sx={{
-                borderRadius: 1.5,
-                py: 0.6,
-                px: 1.25,
-                bgcolor: isCustomizationRoute ? `${c.accent.primary}12` : 'transparent',
-                '&:hover': { bgcolor: isCustomizationRoute ? `${c.accent.primary}18` : `${c.text.tertiary}0A` },
-                transition: 'background-color 0.15s',
-              }}
-            >
-              <ListItemIcon sx={{ color: isCustomizationRoute ? c.accent.primary : c.text.tertiary, minWidth: 32 }}>
-                <ExtensionIcon sx={{ fontSize: 20 }} />
-              </ListItemIcon>
-              <ListItemText
-                primary="Customization"
-                sx={{
-                  '& .MuiListItemText-primary': {
-                    color: isCustomizationRoute ? c.text.primary : c.text.muted,
-                    fontSize: '0.82rem',
-                    fontWeight: isCustomizationRoute ? 600 : 400,
-                  },
-                }}
-              />
-              <ExpandMoreIcon
-                sx={{
-                  color: c.text.ghost,
-                  fontSize: 16,
-                  transition: 'transform 0.2s',
-                  transform: customizationExpanded ? 'rotate(180deg)' : 'rotate(0deg)',
-                }}
-              />
-            </ListItemButton>
-
-            <Collapse in={customizationExpanded} timeout={200}>
-              <Box sx={{ ml: 2, mt: 0.25, mb: 0.5, borderLeft: `1px solid ${c.border.medium}` }}>
-                {CUSTOMIZATION_ITEMS.map((item) => {
-                  // Replaced NavLink with a manual click handler so the
-                  // wrapped (startTransition-aware) navigate runs.
-                  // react-router's NavLink calls its own internal
-                  // navigate which doesn't go through our wrapper,
-                  // bypassing the transition optimization that makes
-                  // Actions/Skills/Modes feel instant.
-                  const isActive = location.pathname === item.path;
-                  return (
-                    <Box
-                      key={item.path}
-                      data-onboarding={item.onboarding}
-                      onClick={() => navigate(item.path)}
-                      onMouseEnter={() => {
-                        // Hover-prefetch the lazy chunk so the click pays
-                        // ~0ms instead of the multi-hundred-ms chunk parse.
-                        // See Main.tsx for the path → import map.
-                        const fn = (window as any).__openswarmPrefetchRoute;
-                        if (typeof fn === 'function') fn(item.path);
-                      }}
-                      sx={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 0.75,
-                        pl: 1.25,
-                        pr: 1,
-                        py: 0.5,
-                        mx: 0.5,
-                        cursor: 'pointer',
-                        // Rounded pill for the active item, same shape as
-                        // toolbar tabs. Use 25-percent accent alpha so
-                        // the warm brand color reads CLEARLY against
-                        // dark-mode bg.secondary; the earlier 10
-                        // percent value muddied to grey and lost the
-                        // selected affordance entirely.
-                        borderRadius: `${c.radius.md}px`,
-                        bgcolor: isActive ? `${c.accent.primary}40` : 'transparent',
-                        '&:hover': { bgcolor: isActive ? `${c.accent.primary}55` : `${c.text.tertiary}0A` },
-                        transition: 'background-color 0.12s',
-                      }}
-                    >
-                      <Typography
-                        sx={{
-                          color: isActive ? c.text.secondary : c.text.ghost,
-                          fontSize: '0.78rem',
-                          fontWeight: isActive ? 500 : 400,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                          flex: 1,
-                          minWidth: 0,
-                        }}
-                      >
-                        {item.label}
-                      </Typography>
-                    </Box>
-                  );
-                })}
-              </Box>
-            </Collapse>
-          </Box>
-
-          {/* Divider */}
-          <Box sx={{ mx: 1.5, my: 0.5, borderTop: `0.5px solid ${c.border.subtle}` }} />
-
-          {/* Apps section */}
-          <Box sx={{ px: 1, mb: 0.25 }}>
-            <ListItemButton
-              onClick={handleAppsClick}
-              onMouseEnter={() => {
-                const fn = (window as any).__openswarmPrefetchRoute;
-                if (typeof fn === 'function') fn('/apps');
-              }}
-              data-onboarding="sidebar-apps"
-              sx={{
-                borderRadius: 1.5,
-                py: 0.6,
-                px: 1.25,
-                bgcolor: isAppsRoute ? `${c.accent.primary}12` : 'transparent',
-                '&:hover': { bgcolor: isAppsRoute ? `${c.accent.primary}18` : `${c.text.tertiary}0A` },
-                transition: 'background-color 0.15s',
-              }}
-            >
-              <ListItemIcon sx={{ color: isAppsRoute ? c.accent.primary : c.text.tertiary, minWidth: 32 }}>
-                <ViewQuiltIcon sx={{ fontSize: 20 }} />
-              </ListItemIcon>
-              <ListItemText
-                primary="Apps"
-                sx={{
-                  '& .MuiListItemText-primary': {
-                    color: isAppsRoute ? c.text.primary : c.text.muted,
-                    fontSize: '0.82rem',
-                    fontWeight: isAppsRoute ? 600 : 400,
-                  },
-                }}
-              />
-              <Tooltip title="New app" placement="right">
-                <IconButton
-                  size="small"
-                  onClick={handleCreateApp}
-                  sx={{
-                    color: c.text.ghost,
-                    p: 0.25,
-                    mr: 0.25,
-                    borderRadius: 1,
-                    '&:hover': { color: c.accent.primary, bgcolor: `${c.accent.primary}14` },
-                  }}
-                >
-                  <AddIcon sx={{ fontSize: 15 }} />
-                </IconButton>
-              </Tooltip>
-              {appsList.length > 0 && (
-                <ExpandMoreIcon
-                  sx={{
-                    color: c.text.ghost,
-                    fontSize: 16,
-                    transition: 'transform 0.2s',
-                    transform: appsExpanded ? 'rotate(180deg)' : 'rotate(0deg)',
-                  }}
-                />
-              )}
-            </ListItemButton>
-
-            <Collapse in={appsExpanded && appsList.length > 0} timeout={200}>
-              <Box
-                sx={{
-                  ml: 2,
-                  mt: 0.25,
-                  mb: 0.5,
-                  borderLeft: `1px solid ${c.border.medium}`,
-                  maxHeight: 240,
-                  overflow: 'auto',
-                  '&::-webkit-scrollbar': { width: 3 },
-                  '&::-webkit-scrollbar-track': { background: 'transparent' },
-                  '&::-webkit-scrollbar-thumb': { background: c.border.medium, borderRadius: 4 },
-                  scrollbarWidth: 'thin',
-                  scrollbarColor: `${c.border.medium} transparent`,
-                }}
-              >
-                {appsList.map((app) => {
-                  const isActive = activeAppId === app.id;
-                  return (
-                    <Box
-                      key={app.id}
-                      onClick={() => navigate(`/apps/${app.id}`)}
-                      sx={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 0.75,
-                        pl: 1.25,
-                        pr: 1,
-                        py: 0.5,
-                        mx: 0.5,
-                        cursor: 'pointer',
-                        // Rounded pill for the active item, same shape as
-                        // toolbar tabs. Use 25-percent accent alpha so
-                        // the warm brand color reads CLEARLY against
-                        // dark-mode bg.secondary; the earlier 10
-                        // percent value muddied to grey and lost the
-                        // selected affordance entirely.
-                        borderRadius: `${c.radius.md}px`,
-                        bgcolor: isActive ? `${c.accent.primary}40` : 'transparent',
-                        '&:hover': { bgcolor: isActive ? `${c.accent.primary}55` : `${c.text.tertiary}0A` },
-                        transition: 'background-color 0.12s',
-                      }}
-                    >
-                      <Typography
-                        sx={{
-                          color: isActive ? c.text.secondary : c.text.ghost,
-                          fontSize: '0.78rem',
-                          fontWeight: isActive ? 500 : 400,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                          flex: 1,
-                          minWidth: 0,
-                        }}
-                      >
-                        {app.name}
-                      </Typography>
-                    </Box>
-                  );
-                })}
-              </Box>
-            </Collapse>
-          </Box>
-
-        </Box>
-
-        {/* Settings */}
-        <Box
-          sx={{
-            px: 1,
-            py: 1,
-            borderTop: `0.5px solid ${c.border.subtle}`,
-          }}
-        >
-          <ListItemButton
-            onClick={() => dispatch(openSettingsModal())}
-            data-onboarding="sidebar-settings-button"
+      <Box sx={{
+        flex: 1,
+        overflow: 'hidden',
+        bgcolor: c.bg.page,
+        position: 'relative',
+        // Float the content as a rounded inset panel ("column pill"): the chrome (bg.secondary) frames it, so there are no divider lines, just air + radius. Fullscreen drops the frame entirely.
+        mt: fsHideChrome ? 0 : '6px',
+        mr: fsHideChrome ? 0 : '6px',
+        mb: fsHideChrome ? 0 : '6px',
+        ml: fsHideChrome ? 0 : '6px',
+        borderRadius: fsHideChrome ? 0 : '14px',
+      }}>
+        {/* One voice controller wraps BOTH the routed content and the persistent Dashboard host, so
+            the spawn-pill mic (which lives in the persistent host, not the Outlet) shares the recorder. */}
+        <VoiceDictationProvider>
+          {/* Hidden (not unmounted) when the dashboard view is active so the persistent Dashboard layered above can take over. */}
+          <Box
             sx={{
-              borderRadius: 1.5,
-              py: 0.6,
-              px: 1.25,
-              '&:hover': { bgcolor: `${c.text.tertiary}0A` },
-              transition: 'background-color 0.15s',
+              position: 'absolute',
+              inset: 0,
+              visibility: isDashboardViewActive ? 'hidden' : 'visible',
+              pointerEvents: isDashboardViewActive ? 'none' : 'auto',
             }}
           >
-            <ListItemIcon sx={{ color: c.text.tertiary, minWidth: 32, position: 'relative' }}>
-              <SettingsIcon sx={{ fontSize: 20 }} />
-              {showUpdateDot && (
-                <Box
-                  sx={{
-                    position: 'absolute',
-                    top: 2,
-                    right: 10,
-                    width: 7,
-                    height: 7,
-                    borderRadius: '50%',
-                    bgcolor: c.accent.primary,
-                    border: `1.5px solid ${c.bg.secondary}`,
-                  }}
-                />
-              )}
-            </ListItemIcon>
-            <ListItemText
-              primary="Settings"
-              sx={{
-                '& .MuiListItemText-primary': {
-                  color: c.text.muted,
-                  fontSize: '0.82rem',
-                  fontWeight: 400,
-                },
-              }}
-            />
-          </ListItemButton>
-        </Box>
-      </Box>
-      <Box
-        onMouseDown={handleResizeStart}
-        onDoubleClick={handleResizeDoubleClick}
-        sx={{
-          // Hit-target is 6px for ergonomic drag but the handle is
-          // positioned at -3px so it overlaps the sidebar/content seam
-          // instead of occupying its own visible column. This kills the
-          // "chunky empty strip" that read as bad spacing without
-          // shrinking the actual drag region.
-          width: 6,
-          marginLeft: '-3px',
-          marginRight: '-3px',
-          flexShrink: 0,
-          cursor: 'col-resize',
-          position: 'relative',
-          zIndex: 10,
-          '&::after': {
-            content: '""',
-            position: 'absolute',
-            top: 0,
-            bottom: 0,
-            left: '50%',
-            transform: 'translateX(-50%)',
-            width: 2,
-            bgcolor: 'transparent',
-            transition: 'background-color 0.2s',
-          },
-          '&:hover::after': {
-            bgcolor: c.border.strong,
-          },
-          '&:active::after': {
-            bgcolor: `${c.accent.primary}40`,
-          },
-        }}
-      />
-      </>
-      )}
+            <Outlet />
+          </Box>
 
-      <Box sx={{ flex: 1, overflow: 'hidden', bgcolor: c.bg.page, position: 'relative' }}>
-        {/* Non-dashboard routes render here. Hidden when the dashboard view is active
-            so the persistent Dashboard layered above can take over the visible area. */}
-        <Box
-          sx={{
-            position: 'absolute',
-            inset: 0,
-            visibility: isDashboardViewActive ? 'hidden' : 'visible',
-            pointerEvents: isDashboardViewActive ? 'none' : 'auto',
-          }}
-        >
-          <Outlet />
-        </Box>
-
-        {/* Persistent Dashboard layer — always mounted once a dashboard has been visited.
-            Hidden via CSS when on other routes so webviews and dashboard state survive
-            route navigation. The Dashboard component reads its dashboardId from the
-            sticky lastDashboardId hook so its dashboardId useEffect doesn't re-fire on
-            incidental URL changes. */}
-        {lastDashboardId && (
-          <DashboardHost visible={isDashboardViewActive}>
-            <Dashboard dashboardId={lastDashboardId} isActive={isDashboardViewActive} />
-          </DashboardHost>
-        )}
+          {/* CSS-hidden on other routes so webviews + state survive nav. */}
+          {lastDashboardId && (
+            <DashboardHost visible={isDashboardViewActive}>
+              <Dashboard dashboardId={lastDashboardId} isActive={isDashboardViewActive} />
+            </DashboardHost>
+          )}
+        </VoiceDictationProvider>
       </Box>
       </Box>
 
       <React.Suspense fallback={null}>
-        <Settings />
       </React.Suspense>
 
-      <Snackbar
-        open={showUpdateSnackbar}
-        autoHideDuration={10000}
-        onClose={() => setSnackbarDismissed(true)}
-        anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}
-      >
-        <Alert
-          severity="info"
-          icon={updateStatus === 'downloaded'
-            ? <RestartAltIcon sx={{ fontSize: 18 }} />
-            : <SystemUpdateAltIcon sx={{ fontSize: 18 }} />
-          }
-          action={
-            <Box sx={{ display: 'flex', gap: 1, alignItems: 'center' }}>
-              <Button
-                size="small"
-                onClick={() => setSnackbarDismissed(true)}
-                sx={{ color: c.text.muted, textTransform: 'none', fontSize: '0.8rem', minWidth: 'auto' }}
-              >
-                Dismiss
-              </Button>
-              {updateStatus === 'available' && (
-                <Button
-                  size="small"
-                  variant="contained"
-                  onClick={handleDownloadUpdate}
-                  sx={{
-                    bgcolor: c.accent.primary,
-                    '&:hover': { bgcolor: c.accent.pressed },
-                    textTransform: 'none',
-                    fontSize: '0.8rem',
-                    borderRadius: 1.5,
-                    minWidth: 'auto',
-                  }}
-                >
-                  Download
-                </Button>
-              )}
-              {updateStatus === 'downloaded' && (
-                <Button
-                  size="small"
-                  variant="contained"
-                  onClick={handleInstallUpdate}
-                  disabled={installing}
-                  startIcon={installing ? <CircularProgress size={12} sx={{ color: '#fff' }} /> : undefined}
-                  sx={{
-                    bgcolor: c.accent.primary,
-                    '&:hover': { bgcolor: c.accent.pressed },
-                    '&.Mui-disabled': { bgcolor: c.accent.primary, color: '#fff', opacity: 0.7 },
-                    textTransform: 'none',
-                    fontSize: '0.8rem',
-                    borderRadius: 1.5,
-                    minWidth: 'auto',
-                  }}
-                >
-                  {installing ? 'Restarting…' : 'Restart & Update'}
-                </Button>
-              )}
-            </Box>
-          }
-          sx={{
-            bgcolor: c.bg.surface,
-            color: c.text.primary,
-            border: `1px solid ${c.border.medium}`,
-            boxShadow: c.shadow.md,
-            '& .MuiAlert-icon': { color: c.accent.primary },
-          }}
-        >
-          {updateStatus === 'available' && `OpenSwarm ${availableVersion} is available`}
-          {updateStatus === 'downloaded' && `OpenSwarm ${availableVersion} downloaded — restart to update`}
-        </Alert>
-      </Snackbar>
+      <ShareRequestHost />
+      <AppToolGrantHost />
+
+      {/* Shell-global right-click host (portals to body): chat surfaces render on non-dashboard routes too, so the menu can't live inside DashboardCanvas. */}
+      <CardContextMenu />
+
+      <WhatsNewCard />
+
+
     </Box>
   );
 };

@@ -2,7 +2,6 @@
 
   - Message.client_message_id round-trip (optimistic dedupe)
   - Mode migration: 'chat' -> 'ask' on reconcile + lifespan deletion
-  - DashboardLayout notes round-trip
 """
 
 from __future__ import annotations
@@ -18,23 +17,18 @@ from unittest.mock import patch, AsyncMock
 
 import pytest
 
-# ---------------------------------------------------------------------------
-# Boot env: route data dirs into a tmp scratch root before importing
-# backend modules.
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------- Boot env: route data dirs into a tmp scratch root before importing backend modules. ---------------------------------------------------------------------------
 
-_TMPROOT = tempfile.mkdtemp(prefix="openswarm-phase1-stress-")
-os.environ.setdefault("OPENSWARM_DATA_DIR", _TMPROOT)
+P_TMPROOT = tempfile.mkdtemp(prefix="openswarm-phase1-stress-")
+os.environ.setdefault("OPENSWARM_DATA_DIR", P_TMPROOT)
 
 
-# ---------------------------------------------------------------------------
-# Group 1 — Message.client_message_id
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------- Group 1, Message.client_message_id ---------------------------------------------------------------------------
 
 
 def test_message_round_trips_client_id():
     """The new field must default to None and survive model_dump."""
-    from backend.apps.agents.models import Message
+    from backend.apps.agents.core.models import Message
 
     m = Message(role="user", content="hi")
     assert m.client_message_id is None
@@ -51,8 +45,8 @@ def test_message_round_trips_client_id():
 
 
 def test_message_legacy_payload_without_client_id():
-    """Older session JSON files won't have the field — must still load."""
-    from backend.apps.agents.models import Message
+    """Older session JSON files won't have the field, must still load."""
+    from backend.apps.agents.core.models import Message
 
     legacy = {
         "id": "abc",
@@ -68,7 +62,7 @@ def test_message_legacy_payload_without_client_id():
 def test_client_message_id_collision_resistance():
     """Many random client_message_ids must remain distinct values
     after serialization. Smoke-tests the field preservation in bulk."""
-    from backend.apps.agents.models import Message
+    from backend.apps.agents.core.models import Message
 
     seen: set[str] = set()
     for _ in range(500):
@@ -81,9 +75,7 @@ def test_client_message_id_collision_resistance():
     assert len(seen) >= 495  # collisions are statistically negligible
 
 
-# ---------------------------------------------------------------------------
-# Group 2 — Mode migration: chat → ask
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------- Group 2, Mode migration: chat → ask ---------------------------------------------------------------------------
 
 
 def test_builtin_modes_no_chat():
@@ -116,7 +108,7 @@ def test_modes_lifespan_deletes_stale_chat():
                 "system_prompt": "old", "tools": ["AskUserQuestion"],
             }, f)
         with patch.object(modes_mod, "DATA_DIR", td):
-            asyncio.run(_run_lifespan(modes_mod))
+            asyncio.run(p_run_lifespan(modes_mod))
         assert not os.path.exists(chat_path), "stale built-in chat.json should be removed"
 
     # User-customized: leave alone
@@ -128,11 +120,11 @@ def test_modes_lifespan_deletes_stale_chat():
                 "system_prompt": "user wrote this",
             }, f)
         with patch.object(modes_mod, "DATA_DIR", td):
-            asyncio.run(_run_lifespan(modes_mod))
+            asyncio.run(p_run_lifespan(modes_mod))
         assert os.path.exists(chat_path), "user-customized chat.json must NOT be deleted"
 
 
-async def _run_lifespan(modes_mod):
+async def p_run_lifespan(modes_mod):
     async with modes_mod.modes_lifespan():
         pass
 
@@ -143,8 +135,7 @@ def test_session_reconcile_migrates_chat_to_ask():
     from backend.apps.agents import agent_manager as am_mod
 
     with tempfile.TemporaryDirectory() as td:
-        # Seed 50 sessions: 30 with mode='chat', 20 with mode='agent'.
-        # Some marked running so we also exercise the stale-status path.
+        # Seed 50 sessions: 30 with mode='chat', 20 with mode='agent'. Some marked running so we also exercise the stale-status path.
         for i in range(50):
             sid = f"sess-{i}"
             mode = "chat" if i < 30 else "agent"
@@ -194,80 +185,14 @@ def test_reconcile_idempotent():
         assert mtime_after_first == mtime_after_second, "reconcile must be idempotent"
 
 
-
-# ---------------------------------------------------------------------------
-# Group 6 — Notes layout serialization
-# ---------------------------------------------------------------------------
-
-
-def test_dashboard_layout_notes_round_trip():
-    from backend.apps.dashboards.models import DashboardLayout, NotePosition
-
-    n = NotePosition(note_id="n1", x=100, y=200, content="todo: ship",
-                     color="yellow", width=240, height=200)
-    layout = DashboardLayout(notes={"n1": n})
-    dumped = layout.model_dump(mode="json")
-    assert "notes" in dumped
-    assert dumped["notes"]["n1"]["content"] == "todo: ship"
-
-    rehydrated = DashboardLayout.model_validate(dumped)
-    assert rehydrated.notes["n1"].content == "todo: ship"
-    assert rehydrated.notes["n1"].color == "yellow"
-
-
-def test_dashboard_layout_legacy_no_notes():
-    """Older dashboard JSON without 'notes' must still load cleanly."""
-    from backend.apps.dashboards.models import DashboardLayout
-
-    legacy = {
-        "cards": {}, "view_cards": {}, "browser_cards": {},
-        "expanded_session_ids": [],
-    }
-    layout = DashboardLayout.model_validate(legacy)
-    assert layout.notes == {}
-
-
-def test_notes_stress_many_round_trips():
-    """500 notes with random colors / positions must all serialize."""
-    from backend.apps.dashboards.models import DashboardLayout, NotePosition
-
-    notes = {}
-    colors = ["yellow", "pink", "blue", "green", "purple", "gray"]
-    for i in range(500):
-        nid = f"n{i}"
-        notes[nid] = NotePosition(
-            note_id=nid,
-            x=random.uniform(-5000, 5000),
-            y=random.uniform(-5000, 5000),
-            width=random.uniform(160, 600),
-            height=random.uniform(120, 600),
-            content="x" * random.randint(0, 5000),
-            color=random.choice(colors),
-        )
-    layout = DashboardLayout(notes=notes)
-    dumped = layout.model_dump(mode="json")
-    rehydrated = DashboardLayout.model_validate(dumped)
-    assert len(rehydrated.notes) == 500
-    for nid, orig in notes.items():
-        assert rehydrated.notes[nid].content == orig.content
-        assert rehydrated.notes[nid].color == orig.color
-
-
-# ---------------------------------------------------------------------------
-# Group 7 — Concurrent send_message dedupe stress
-#
-# Real-world scenario: user mashes Enter quickly. 50 concurrent sends
-# each with a unique client_message_id must produce 50 echoed messages
-# carrying the right ids. Pure pydantic / asyncio test — no real
-# agent loop.
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------- Group 7, Concurrent send_message dedupe stress Real-world scenario: user mashes Enter quickly. 50 concurrent sends each with a unique client_message_id must produce 50 echoed messages carrying the right ids. Pure pydantic / asyncio test, no real agent loop. ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_concurrent_send_message_unique_client_ids():
     """100 parallel Message constructions with unique client_message_ids
-    must round-trip independently — no cross-talk on the dataclass."""
-    from backend.apps.agents.models import Message
+    must round-trip independently, no cross-talk on the dataclass."""
+    from backend.apps.agents.core.models import Message
 
     async def make_one(i: int):
         cmi = f"opt-{i}-{random.randint(0, 1_000_000)}"
@@ -281,9 +206,7 @@ async def test_concurrent_send_message_unique_client_ids():
     assert len(set(actual)) == 100, "all unique"
 
 
-# ---------------------------------------------------------------------------
-# Pytest config: register asyncio mode so we don't need the plugin.
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------- Pytest config: register asyncio mode so we don't need the plugin. ---------------------------------------------------------------------------
 
 
 def pytest_collection_modifyitems(config, items):

@@ -10,11 +10,23 @@
 [CmdletBinding()]
 param(
     [switch]$Sign,
-    [switch]$Publish
+    [switch]$Publish,
+    # Fast CI gate path: build only the unpacked win-unpacked\ dir (no NSIS
+    # installer, no LZMA compression of the ~1GB tree - the slowest packaging
+    # phase). verify-all + Playwright drive the unpacked OpenSwarm.exe directly.
+    [switch]$DirOnly,
+    # Phase 7 A/B: build a Squirrel.Windows installer instead of the default
+    # NSIS one, from the SAME staged tree / SAME commit. Opt-in only; NSIS stays
+    # the default and shipped target until Squirrel is proven faster AND its
+    # rollback works on real Win 10/11 machines. EXPERIMENTAL / unverified in CI.
+    [switch]$Squirrel
 )
 
 $ErrorActionPreference = 'Stop'
 if ($Publish) { $Sign = $true }
+# Override only the win target; everything else (signing hook, extraResources,
+# publish config) merges from electron/package.json's build block unchanged.
+$TargetOverride = if ($Squirrel) { @('--config.win.target=squirrel', '--config.squirrelWindows.iconUrl=https://raw.githubusercontent.com/openswarm-ai/openswarm/main/electron/build/icon.ico') } else { @() }
 
 $ScriptDir   = Split-Path -Parent $PSCommandPath
 $ProjectRoot = Split-Path -Parent $ScriptDir
@@ -58,6 +70,10 @@ if ($Sign) {
         Write-Host "Copy .env.windows.example to .env.windows and fill in values."
         exit 1
     }
+    # A signed build is one users actually run, so its Widevine VMP signature is
+    # mandatory: the afterPack hook hard-fails on a missing/failed signature rather
+    # than ship an installer whose Spotify/Netflix audio is silently dead.
+    $env:VMP_REQUIRE_SIGN = '1'
 }
 
 # --- Step 0: Bundled uv + uvx for Windows ---
@@ -71,8 +87,13 @@ New-Item -ItemType Directory -Force -Path $UvBinDir | Out-Null
 $NeedUv = -not (Test-Path (Join-Path $UvBinDir 'uv.exe')) -or `
           -not (Test-Path (Join-Path $UvBinDir 'uvx.exe'))
 if ($NeedUv) {
-    Write-Host "[0] Downloading uv + uvx for Windows..."
-    $UvUrl = 'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip'
+    # Pinned uv version. "latest" used to mean a fresh uv could appear in any
+    # build with zero warning, breaking reproducibility (pillar 3). Override
+    # with $env:UV_VERSION when deliberately bumping; keep mac (build-app.sh)
+    # in lockstep. 0.11.16 is what "latest" resolved to when this was pinned.
+    $UvVersion = if ($env:UV_VERSION) { $env:UV_VERSION } else { '0.11.16' }
+    Write-Host "[0] Downloading uv + uvx $UvVersion for Windows..."
+    $UvUrl = "https://github.com/astral-sh/uv/releases/download/$UvVersion/uv-x86_64-pc-windows-msvc.zip"
     $TmpZip = Join-Path $env:TEMP "uv-win-$([guid]::NewGuid()).zip"
     $TmpExtract = Join-Path $env:TEMP "uv-win-extract-$([guid]::NewGuid())"
     try {
@@ -235,8 +256,11 @@ Write-Host ""
 Write-Host "[1/5] Building frontend..."
 Push-Location (Join-Path $ProjectRoot 'frontend')
 try {
-    & npm install
-    if ($LASTEXITCODE -ne 0) { throw "npm install (frontend) failed" }
+    # npm ci (not install): installs exactly what package-lock.json pins, never
+    # silently mutates the lock, fails loudly on drift. Reproducible builds
+    # (pillar 3) depend on the lock being boss.
+    & npm ci
+    if ($LASTEXITCODE -ne 0) { throw "npm ci (frontend) failed" }
     & npm run build
     if ($LASTEXITCODE -ne 0) { throw "frontend build failed" }
 } finally { Pop-Location }
@@ -261,6 +285,10 @@ if (-not (Test-Path (Join-Path $ProjectRoot 'electron\python-env'))) {
 }
 Write-Host "Python environment ready."
 Write-Host ""
+# NOTE: #9 items 1+3 (zip stdlib + pyc-only site-packages) were measured to give
+# NO cold-start benefit (cold is native-binary-scan-bound, not file-count-bound),
+# so they are NOT wired in. scripts/zip-python-stdlib.ps1 + strip-py-to-pyc.ps1
+# remain as drafts. The cold lever is the opt-in Defender exclusion (item 5).
 
 # --- Step 3: Fetch Router from npm ---
 # The 9router Next.js server is published as an npm package with a pre-built
@@ -298,11 +326,13 @@ try {
     Write-Host "[3b] Downloading $NodeUrl..."
     Invoke-WebRequest -Uri $NodeUrl -OutFile $NodeZip -UseBasicParsing
     Expand-Archive -Path $NodeZip -DestinationPath $NodeExtract -Force
-    # Ship just node.exe — npm/npx are unused at runtime (router + MCP
-    # bundles are pre-built). Saves ~70 MB from the installer.
-    $SrcNode = Join-Path $NodeExtract "node-$NodeVersion-win-x64\node.exe"
+    $SrcRoot = Join-Path $NodeExtract "node-$NodeVersion-win-x64"
+    $SrcNode = Join-Path $SrcRoot 'node.exe'
     if (-not (Test-Path $SrcNode)) { throw "node.exe not found at $SrcNode after extract" }
     Copy-Item -Force $SrcNode (Join-Path $NodeStageDir 'node.exe')
+    # Bundle npm too so packaged apps with custom deps can `npm install` them. npm.cmd + node_modules\npm sit next to node.exe in the win dist; p_resolve_npm finds node_dir\npm.cmd.
+    Copy-Item -Force (Join-Path $SrcRoot 'npm.cmd') (Join-Path $NodeStageDir 'npm.cmd')
+    Copy-Item -Recurse -Force (Join-Path $SrcRoot 'node_modules') (Join-Path $NodeStageDir 'node_modules')
     $Size = (Get-Item (Join-Path $NodeStageDir 'node.exe')).Length / 1MB
     Write-Host ("[3b] Node {0} (x64) staged ({1:N1} MB)" -f $NodeVersion, $Size)
 } finally {
@@ -329,6 +359,70 @@ function Copy-Excluded($Source, $Dest, $Exclude) {
 Copy-Excluded `
     (Join-Path $ProjectRoot 'backend') (Join-Path $Staging 'backend') `
     @{ Dirs = @('__pycache__','.venv','data','uv-bin','tests'); Files = @('*.pyc','.env','.env.*') }
+# The '.env.*' exclude above is recursive, so it also strips the vendored
+# webapp_template/.env.example that seed_workspace copies into each new app's
+# .env (BACKEND_PORT=NONE). The mac build anchors its exclude to avoid this;
+# here we restore the one file. Without it, Windows-built apps seed with no
+# .env, run.sh takes the backend branch, and the app dies on a missing backend.
+# (seed_workspace also now writes a default .env when this is absent, but
+# shipping it keeps the template snapshot complete and matches mac.)
+$EnvExampleSrc = Join-Path $ProjectRoot 'backend\apps\outputs\webapp_template\.env.example'
+$EnvExampleDst = Join-Path $Staging 'backend\apps\outputs\webapp_template\.env.example'
+if (Test-Path $EnvExampleSrc) {
+    New-Item -ItemType Directory -Force -Path (Split-Path $EnvExampleDst -Parent) | Out-Null
+    Copy-Item -Force $EnvExampleSrc $EnvExampleDst
+    Write-Host "Restored webapp_template/.env.example (stripped by the .env.* exclude)"
+}
+
+# --- Step 4b: Pre-build the webapp-template node_modules archive (.tar.gz).
+# The Windows build never shipped any node_modules, and the bundled node has no
+# npm, so the App Builder frontend had no way to get its deps; the preview died
+# with the misleading "backend exited with code 1". We ship a single compressed
+# archive (mirrors the Mac build's step 3c); the runtime's _try_extract_bundled_archive
+# unpacks it into the warm cache (kicked off in the background by
+# warm_cache_in_background at startup, so it is off the first-app create path).
+# NOTE: we deliberately do NOT ship node_modules pre-extracted into resources --
+# that adds ~30k tiny files which made electron-builder/Squirrel LZMA compression
+# blow the build past 50 min and bloats the installer. One .tar.gz (~26 MB) keeps
+# the build fast and the installer small. Built natively so the esbuild/rollup
+# win32 binaries are correct. Non-fatal: a failure warns but does not break the
+# build. Digest == _warm_cache_digest() (sha256 of frontend/package.json, 12 hex).
+Write-Host "[4b] Pre-building webapp-template node_modules archive (.tar.gz)..."
+try {
+    $TmplFrontend = Join-Path $Staging 'backend\apps\outputs\webapp_template\frontend'
+    $PkgJson = Join-Path $TmplFrontend 'package.json'
+    if (-not (Test-Path $PkgJson)) { throw "template package.json not found at $PkgJson" }
+    $Digest = (Get-FileHash -Algorithm SHA256 $PkgJson).Hash.ToLower().Substring(0, 12)
+    $CacheDir = Join-Path $Staging 'backend\apps\outputs\webapp_template_cache'
+    New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
+    $OutArchive = Join-Path $CacheDir "node_modules.$Digest.tar.gz"
+    $WorkDir = Join-Path $env:TEMP "os-tmpl-nm-$([guid]::NewGuid())"
+    New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+    try {
+        Copy-Item -Force $PkgJson (Join-Path $WorkDir 'package.json')
+        $Lock = Join-Path $TmplFrontend 'package-lock.json'
+        Push-Location $WorkDir
+        if (Test-Path $Lock) {
+            Copy-Item -Force $Lock (Join-Path $WorkDir 'package-lock.json')
+            & npm ci --prefer-offline --no-audit --no-fund --loglevel=error
+        } else {
+            & npm install --prefer-offline --no-audit --no-fund --loglevel=error
+        }
+        if ($LASTEXITCODE -ne 0) { throw "npm install/ci failed ($LASTEXITCODE)" }
+        if (-not (Test-Path (Join-Path $WorkDir 'node_modules'))) { throw "no node_modules produced" }
+        # tar.exe (bsdtar) ships with Windows 10+; archive root is node_modules/.
+        & tar -czf $OutArchive -C $WorkDir node_modules
+        if ($LASTEXITCODE -ne 0) { throw "tar failed ($LASTEXITCODE)" }
+        Pop-Location
+        $ArchMB = (Get-Item $OutArchive).Length / 1MB
+        Write-Host ("[4b] webapp-template archive staged: node_modules.$Digest.tar.gz ({0:N1} MB)" -f $ArchMB)
+    } finally {
+        if ((Get-Location).Path -eq $WorkDir) { Pop-Location }
+        if (Test-Path $WorkDir) { Remove-Item -Recurse -Force $WorkDir }
+    }
+} catch {
+    Write-Warning "[4b] webapp-template archive build FAILED: $_  (App Builder first-app falls back to live npm; non-fatal)"
+}
 # data: backend/config/paths.py points DATA_ROOT at %APPDATA%/OpenSwarm/data in
 # packaged mode and no code seeds from the bundle, so the entire shipped
 # backend/data/ tree was dead weight (and was leaking the dev machine's
@@ -337,27 +431,18 @@ Copy-Excluded `
 # so extraResources can substitute ${arch} (matches the mac build).
 
 # Production .env: OAuth helper base URL + Google credentials. See
-# scripts/build-app.sh for the rationale; v1.0.29 cloud-proxied the OAuth flow,
-# but the bundled google_workspace_mcp still needs CLIENT_SECRET at startup.
-# v1.0.30 plans to fork or replace that MCP and drop the secret here.
+# Google client_id/secret are no longer shipped: nothing reads them at runtime,
+# so we don't bake a secret into the .env.
 $ShipOauthBaseUrl = if ($env:OPENSWARM_OAUTH_BASE_URL_OVERRIDE) {
     $env:OPENSWARM_OAUTH_BASE_URL_OVERRIDE
 } else {
     'https://api.openswarm.com'
 }
-$GoogleClientIdShip     = $env:GOOGLE_OAUTH_CLIENT_ID
-$GoogleClientSecretShip = $env:GOOGLE_OAUTH_CLIENT_SECRET
-if (-not $GoogleClientIdShip -or -not $GoogleClientSecretShip) {
-    Write-Host "ERROR: GOOGLE_OAUTH_CLIENT_ID/SECRET missing in backend\.env -- required for Google MCP." -ForegroundColor Red
-    exit 1
-}
 $ShipEnvPath = Join-Path $Staging 'backend\.env'
 New-Item -ItemType Directory -Force -Path (Split-Path $ShipEnvPath -Parent) | Out-Null
 @(
-    "# OAuth helper base URL + Google OAuth credentials.",
-    "OPENSWARM_OAUTH_BASE_URL=$ShipOauthBaseUrl",
-    "GOOGLE_OAUTH_CLIENT_ID=$GoogleClientIdShip",
-    "GOOGLE_OAUTH_CLIENT_SECRET=$GoogleClientSecretShip"
+    "# OAuth helper base URL.",
+    "OPENSWARM_OAUTH_BASE_URL=$ShipOauthBaseUrl"
 ) | Set-Content -Path $ShipEnvPath
 Write-Host "Staged production .env"
 
@@ -382,18 +467,68 @@ Write-Host "  Safe to modify your codebase now.     " -BackgroundColor Green -Fo
 Write-Host "========================================" -BackgroundColor Green -ForegroundColor White
 Write-Host ""
 
+# --- Provenance stamp ---
+# Record the exact commit this artifact was built from. electron\build-info.json
+# ships inside the asar; main.js reads it for the startup [provenance] log line
+# and the About panel. Gitignored + regenerated each build.
+$BuildSha = (git -C $ProjectRoot rev-parse HEAD 2>$null)
+if (-not $BuildSha) { $BuildSha = 'unknown' }
+$BuildVersion = (Get-Content -Raw (Join-Path $ProjectRoot 'electron\package.json') | ConvertFrom-Json).version
+$BuildChannel = if ($BuildVersion -match '-') { 'experimental' } else { 'stable' }
+$BuildShortSha = if ($BuildSha.Length -ge 12) { $BuildSha.Substring(0, 12) } else { $BuildSha }
+$BuildInfo = [ordered]@{
+    sha      = $BuildSha
+    shortSha = $BuildShortSha
+    builtAt  = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    channel  = $BuildChannel
+    version  = $BuildVersion
+}
+$BuildInfo | ConvertTo-Json -Compress | Set-Content -Path (Join-Path $ProjectRoot 'electron\build-info.json') -Encoding utf8
+Write-Host "Stamped build-info.json: sha=$BuildShortSha channel=$BuildChannel"
+
+# --- Step 4.5: Sign the bundled Claude CLI before packaging ---
+# The Bun-compiled claude.exe ships unsigned inside python-env, and Windows AV
+# quarantines it out of installed apps (field class: "Claude Code not found",
+# permanent product death). Sign it with the same Azure Trusted Signing hook as
+# the app exe, then smoke it: Authenticode appends to the PE, and a Bun exe that
+# locates its embedded bundle end-of-file-relative would break; a broken CLI must
+# fail the build here, never ship.
+if ($Sign) {
+    $BundledCli = Join-Path $ProjectRoot 'electron\python-env\Lib\site-packages\claude_agent_sdk\_bundled\claude.exe'
+    if (-not (Test-Path $BundledCli)) { throw "bundled claude.exe not found at $BundledCli (python-env layout changed?)" }
+    Write-Host "[4.5/5] Signing bundled Claude CLI..."
+    Push-Location $ProjectRoot
+    try {
+        & node -e "require('./electron/build/sign-windows.js').default({ path: process.argv[1] }).then(() => process.exit(0), (e) => { console.error(e); process.exit(1); })" $BundledCli
+        if ($LASTEXITCODE -ne 0) { throw "signing bundled claude.exe failed" }
+    } finally {
+        Pop-Location
+    }
+    & $BundledCli --version
+    if ($LASTEXITCODE -ne 0) { throw "signed claude.exe no longer runs (signing corrupted the Bun binary); aborting build" }
+    Write-Host "Bundled Claude CLI signed and still runs."
+    Write-Host ""
+}
+
 # --- Step 5: Package with electron-builder ---
 Write-Host "[5/5] Packaging with electron-builder..."
 Push-Location (Join-Path $ProjectRoot 'electron')
 try {
-    & npm install
-    if ($LASTEXITCODE -ne 0) { throw "npm install (electron) failed" }
+    # npm ci: lockfile-exact, no drift. See frontend note above.
+    & npm ci
+    if ($LASTEXITCODE -ne 0) { throw "npm ci (electron) failed" }
 
     if (-not $Sign) {
         $env:CSC_IDENTITY_AUTO_DISCOVERY = 'false'
     }
 
-    if ($Publish) {
+    if ($DirOnly) {
+        # Unpacked-only build for the fast CI gate. afterPack (router node_modules)
+        # and locale-pak filtering still run during the pack phase, so the produced
+        # win-unpacked\OpenSwarm.exe is fully functional; only the NSIS installer +
+        # update feed are skipped (verify-update-feed skips cleanly when absent).
+        & npx electron-builder --win --x64 --dir $TargetOverride --publish never
+    } elseif ($Publish) {
         # Safety check: warn if the matching Mac release isn't on GitHub yet.
         # Mac and Windows publishes don't conflict (different asset names,
         # different latest*.yml manifests), but a Windows-only release means
@@ -417,14 +552,42 @@ try {
             Write-Host "  -> Continuing in 8s. Press Ctrl+C to abort." -ForegroundColor Yellow
             Start-Sleep -Seconds 8
         }
-        & npx electron-builder --win --x64 --publish always
+        & npx electron-builder --win --x64 $TargetOverride --publish always
     } else {
-        & npx electron-builder --win --x64 --publish never
+        & npx electron-builder --win --x64 $TargetOverride --publish never
     }
     if ($LASTEXITCODE -ne 0) { throw "electron-builder failed" }
 } finally { Pop-Location }
 
+# NOTE: the bundled 9Router's node_modules (which electron-builder 26 drops from
+# extraResources) is restored by the build/after-pack.js afterPack hook, which
+# runs inside electron-builder BEFORE code-signing so the copied files are sealed
+# by the signature. See that file for the why.
+
 Remove-Item -Recurse -Force $Staging -ErrorAction SilentlyContinue
+
+# --- Step 5b: Stable-named installer alias for the website download button ---
+# Squirrel names the local installer per `artifactName` (in
+# dist\squirrel-windows\) but RENAMES the published asset to
+# `openswarm-Setup-<version>.exe`, so the fixed openswarm.com download link
+# 404s without this stable-named copy. -Recurse because the .exe sits in the
+# squirrel-windows\ subdir, not the dist\ root. Byte copy keeps the signature;
+# invisible to the updater, which keys off RELEASES + .nupkg, not the filename.
+if ($Publish) {
+    Write-Host "[5b/5] Uploading stable-named installer alias (OpenSwarm-Setup-x64.exe)..."
+    $version  = (Get-Content -Raw (Join-Path $ProjectRoot 'electron\package.json') | ConvertFrom-Json).version
+    $DistDir  = Join-Path $ProjectRoot 'electron\dist'
+    $SetupExe = Get-ChildItem -Path $DistDir -Recurse -Filter '*Setup*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $SetupExe) { throw "No Squirrel Setup .exe found under $DistDir to alias" }
+    if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
+        throw "gh CLI not found; cannot upload OpenSwarm-Setup-x64.exe alias (install gh or upload it manually)"
+    }
+    $AliasExe = Join-Path $DistDir 'OpenSwarm-Setup-x64.exe'
+    Copy-Item -Force $SetupExe.FullName $AliasExe
+    & gh release upload "v$version" $AliasExe --repo openswarm-ai/openswarm --clobber
+    if ($LASTEXITCODE -ne 0) { throw "gh release upload of OpenSwarm-Setup-x64.exe failed" }
+    Write-Host "Uploaded OpenSwarm-Setup-x64.exe to release v$version."
+}
 
 Write-Host ""
 Write-Host "========================================"

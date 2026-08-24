@@ -17,31 +17,29 @@ export interface SubscriptionStatus {
   [key: string]: any;
 }
 
-export interface SubscriptionsState {
-  status: SubscriptionStatus | null;
+export interface DeadProvider {
+  provider: string;
+  label: string;
 }
 
-// Minimal slice-shape — used by selectors so the slice doesn't import
-// from store.ts (would create a circular dependency with the configured
-// store, even type-only).
+export interface SubscriptionsState {
+  status: SubscriptionStatus | null;
+  healthDead: DeadProvider[];
+  healthCliMissing: boolean;
+  healthToastOpen: boolean;
+}
+
+// Minimal slice shape for selectors; avoids circular type import from store.ts.
 type WithSubscriptions = { subscriptions: SubscriptionsState };
 
 const initialState: SubscriptionsState = {
   status: null,
+  healthDead: [],
+  healthCliMissing: false,
+  healthToastOpen: false,
 };
 
-// Mirrors `GET /agents/subscriptions/status` into Redux so the onboarding
-// gate (and any other consumer) can react to OAuth-driven subscription
-// connections — the actual tokens live in 9Router-managed storage, not in
-// settings.data, so this slice is the only frontend signal that an
-// "external subscription" has been hooked up.
-//
-// `preserveTransient` keeps a previously-seen `running: true` state when a
-// refresh comes back with `running: false`. The backend's `is_running()`
-// probe has a short sync timeout that can be exceeded while 9Router is
-// streaming inference, producing false negatives that would otherwise
-// flip the Settings cards into a "Starting subscription service..."
-// spinner mid-session.
+/** Mirror /agents/subscriptions/status into Redux; preserveTransient debounces is_running() false negatives. */
 export const fetchSubscriptionStatus = createAsyncThunk(
   'subscriptions/fetchStatus',
   async (opts: { preserveTransient?: boolean } | undefined, { getState }) => {
@@ -57,6 +55,15 @@ export const fetchSubscriptionStatus = createAsyncThunk(
   },
 );
 
+/** Boot-time login-health check; `skipped` means the router wasn't up yet, caller may retry once. */
+export const fetchProviderHealth = createAsyncThunk(
+  'subscriptions/fetchHealth',
+  async (): Promise<{ dead: DeadProvider[]; skipped: boolean; cli_missing?: boolean }> => {
+    const r = await fetch(`${API_BASE}/agents/subscriptions/health`);
+    return (await r.json()) as { dead: DeadProvider[]; skipped: boolean; cli_missing?: boolean };
+  },
+);
+
 const subscriptionsSlice = createSlice({
   name: 'subscriptions',
   initialState,
@@ -64,35 +71,69 @@ const subscriptionsSlice = createSlice({
     setSubscriptionStatus(state, action: PayloadAction<SubscriptionStatus | null>) {
       state.status = action.payload;
     },
+    // Optimistic: 9Router /providers lags /exchange, so refetching right after would clobber the just-connected state with stale data. The 30s poller reconciles.
+    markSubscriptionConnected(state, action: PayloadAction<{ provider: string }>) {
+      if (!state.status) return;
+      const { provider } = action.payload;
+      const isArr = Array.isArray(state.status.providers);
+      const conns: SubscriptionConnection[] = isArr
+        ? (state.status.providers as SubscriptionConnection[])
+        : ((state.status.providers as { connections?: SubscriptionConnection[] } | undefined)?.connections ?? []);
+      const existing = conns.find((c) => c.provider === provider);
+      if (existing) {
+        existing.isActive = true;
+        existing.testStatus = 'active';
+      } else {
+        conns.push({ provider, isActive: true, testStatus: 'active' });
+      }
+      if (isArr) {
+        state.status.providers = conns;
+      } else {
+        state.status.providers = { connections: conns };
+      }
+    },
+    hideProviderHealthToast(state) {
+      state.healthToastOpen = false;
+    },
   },
   extraReducers: (builder) => {
     builder.addCase(fetchSubscriptionStatus.fulfilled, (state, action) => {
       state.status = action.payload;
     });
+    builder.addCase(fetchProviderHealth.fulfilled, (state, action) => {
+      // cli_missing is filesystem truth, valid even when the router probe was skipped.
+      state.healthCliMissing = action.payload.cli_missing ?? false;
+      if (action.payload.skipped) {
+        state.healthToastOpen = state.healthToastOpen || state.healthCliMissing;
+        return;
+      }
+      state.healthDead = action.payload.dead ?? [];
+      state.healthToastOpen = state.healthDead.length > 0 || state.healthCliMissing;
+    });
   },
 });
 
-export const { setSubscriptionStatus } = subscriptionsSlice.actions;
+export const { setSubscriptionStatus, markSubscriptionConnected, hideProviderHealthToast } = subscriptionsSlice.actions;
 
-// Pulls the connections array out of the polymorphic `providers` shape
-// (`{ connections: [...] }` for the modern response, bare array for the
-// legacy one). Returns [] for the loading state.
+// Stable empty ref so the selector doesn't hand back a fresh [] each call (forces needless rerenders).
+const EMPTY_CONNECTIONS: SubscriptionConnection[] = [];
+
+/** Unwraps the polymorphic `providers` shape (modern object vs legacy array). */
+let p_lastRows: SubscriptionConnection[] | null = null;
+let p_lastFiltered: SubscriptionConnection[] | null = null;
+
 export function selectSubscriptionConnections(
   state: WithSubscriptions,
 ): SubscriptionConnection[] {
   const providers = state.subscriptions.status?.providers;
-  if (!providers) return [];
-  if (Array.isArray(providers)) return providers;
-  return providers.connections ?? [];
-}
-
-export function isProviderConnected(
-  state: WithSubscriptions,
-  providerId: string,
-): boolean {
-  return selectSubscriptionConnections(state).some(
-    (p) => p.provider === providerId && (p.isActive || p.testStatus === 'active'),
-  );
+  if (!providers) return EMPTY_CONNECTIONS;
+  const rows = Array.isArray(providers) ? providers : (providers.connections ?? EMPTY_CONNECTIONS);
+  // The free-trial/Pro lane is an OpenSwarm-managed router row, not a connection the USER made; counting it made a fresh trial look "connected" (dead Connect-beat rows, premature onConnected, phantom green rings). Memoized per rows identity so useSelector consumers don't churn.
+  if (rows === p_lastRows && p_lastFiltered) return p_lastFiltered;
+  const filtered = rows.filter((p) => !/\(OpenSwarm-managed\)/.test(p.name ?? ''));
+  p_lastRows = rows;
+  p_lastFiltered = filtered.length === rows.length ? rows : filtered;
+  return p_lastFiltered;
 }
 
 export function hasAnyActiveSubscription(state: WithSubscriptions): boolean {

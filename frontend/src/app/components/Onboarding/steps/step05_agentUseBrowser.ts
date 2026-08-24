@@ -18,32 +18,17 @@ export const step05: OnboardingStep = {
       kind: 'wait_user',
       condition: { kind: 'click_target', target: S.newAgentButton },
     },
-    // Offset nudge: cursor SVG is asymmetric (tip top-left, body
-    // extends ~8px right and ~10px down). Default rect-center pinning
-    // puts the cursor BODY over the adjacent paperclip "Attach file"
-    // button instead of this icon. Shifting the tip up-and-left by
-    // (-10, -10) puts the body's visual center over this icon's
-    // center, where it belongs.
+    // Offset (-10,-10): cursor SVG is asymmetric so default-center pins on the adjacent paperclip.
     { kind: 'move_to', target: S.elementSelectionToggle, offset: { x: -10, y: -10 } },
     { kind: 'popup', text: 'Tap here to plug a browser into this chat.' },
     {
       kind: 'wait_user',
       condition: { kind: 'click_target', target: S.elementSelectionToggle },
     },
-    // Auto-fit the canvas before the drag-select demo so BOTH the new
-    // chat card AND the browser card are visible together. Without
-    // this, Dashboard's autoFocusSessionId pans the camera to center
-    // the freshly-created chat, which often clips the browser card half
-    // off-screen — and the user gets confused trying to drag-select
-    // something they can barely see. simulate:true clicks the
-    // fit-to-view toolbar button programmatically; user sees the
-    // camera resnap to a clean view in ~300ms before the drag demo.
+    // Fit-to-view so chat + browser card are both visible for drag-select; autoFocusSessionId otherwise clips.
     { kind: 'move_to', target: S.canvasFitToView },
     { kind: 'click', target: S.canvasFitToView, simulate: true },
     { kind: 'delay', ms: 350 },
-    // AC demonstrates the drag-select on the browser card, then asks the
-    // user to do the same gesture for real (the actual product wires up
-    // the selection during a real mouse drag).
     { kind: 'drag_select', target: 'browser-card' },
     {
       kind: 'popup',
@@ -54,20 +39,18 @@ export const step05: OnboardingStep = {
       condition: { kind: 'event_bus', event: 'agent:attached_to_browser' },
       timeoutMs: 90000,
     },
+    // Guide, don't commandeer: invite the user to ask for any web task in their own words instead of typing + sending a canned prompt for them.
     { kind: 'move_to', target: S.chatInput },
     {
-      kind: 'type_into',
-      target: S.chatInput,
-      text: 'Pull up the open swarm website (openswarm.com) and find the docs',
-      speedMs: 12,
+      kind: 'popup',
+      text: 'Now ask it to do something on the web in your own words, then send.',
     },
-    { kind: 'move_to', target: S.chatSendButton },
-    { kind: 'click', target: S.chatSendButton, simulate: true },
-    // Quick canvas-controls tour, NOT a real step. The user now has a
-    // browser + chat on the canvas, which is the first time those
-    // toolbar buttons (fit-to-view, tidy, minimap) actually have
-    // anything meaningful to do. AC just hovers each one and drops a
-    // single short popup; no waits, no clicks expected from the user.
+    {
+      kind: 'wait_user',
+      condition: { kind: 'event_bus', event: 'chat:message_sent' },
+      timeoutMs: 180000,
+    },
+    // Inline canvas-controls tour (hover + popup, no waits/clicks expected).
     { kind: 'move_to', target: S.canvasFitToView },
     { kind: 'popup', text: 'Heads up! This snaps everything back into view.' },
     { kind: 'delay', ms: 1800 },

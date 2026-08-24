@@ -1,20 +1,21 @@
-const port = (window as any).__OPENSWARM_PORT__ || 8324;
+import { noteBackendFailure, noteBackendSuccess, noteRequestStalled, setBackendProber } from '@/shared/backendConnection';
+
+const _w = window as any;
+// Prefer the preload-injected port; if it's missing (preload raced the backend port being picked), re-query the live value before falling back to 8324. The bare 8324 guess is wrong on any machine where the backend landed on a fallback port (e.g. 8324 was held by a leftover backend); see the self-heal below.
+const port =
+  _w.__OPENSWARM_PORT__ ||
+  (_w.openswarm && typeof _w.openswarm.getBackendPortLive === 'function'
+    ? _w.openswarm.getBackendPortLive()
+    : 0) ||
+  8324;
 const host = window.location.hostname || 'localhost';
 
 export const API_BASE = `http://${host}:${port}/api`;
 export const WS_BASE = `ws://${host}:${port}`;
-// Must match openswarm-cloud's PUBLIC_BASE_URL (fly.toml) and the redirect
-// URI registered on the Google OAuth client. The historical `.ai` value
-// resolved to NXDOMAIN — fine while no frontend caller used it directly,
-// but the v1.0.29 sign-in gate is the first frontend caller that
-// constructs URLs from this constant, so the typo had to go.
+// Must match openswarm-cloud's PUBLIC_BASE_URL (fly.toml) and the Google OAuth redirect URI.
 export const OPENSWARM_DEFAULT_PROXY_URL = 'https://api.openswarm.com';
 
-// Per-install auth token. Fetched from Electron's main process via the
-// preload contextBridge. We cache it after first resolution so every
-// API/WS call is synchronous. On Electron hot-reload the token rotates;
-// call `refreshAuthToken()` from a 4401 WS handler to pick up a new
-// one without a full page reload.
+// Per-install token from Electron preload; cached after first resolve. Call refreshAuthToken() on 4401.
 let _authTokenCache: string = '';
 let _authTokenPromise: Promise<string> | null = null;
 
@@ -31,37 +32,50 @@ export async function refreshAuthToken(): Promise<string> {
     } catch {
       _authTokenCache = '';
     }
+    return _authTokenCache;
+  }
+  // Dev (split-port, no Electron preload): the backend hands us the token over localhost. The route 404s in packaged builds, so this only fires under run.sh.
+  try {
+    const r = await fetch(`http://${host}:${port}/api/dev/token`);
+    if (r.ok) {
+      const data = await r.json();
+      _authTokenCache = typeof data?.token === 'string' ? data.token : '';
+    }
+  } catch {
+    _authTokenCache = '';
   }
   return _authTokenCache;
 }
 
-// Resolve-once helper: the first call kicks off the IPC request; any
-// concurrent calls reuse the same promise. Frontend bootstrap awaits
-// this before the first API call so the token is ready.
+/** Resolve auth token once; concurrent callers share the same promise. */
 export function ensureAuthToken(): Promise<string> {
   if (_authTokenPromise) return _authTokenPromise;
-  _authTokenPromise = refreshAuthToken();
+  _authTokenPromise = refreshAuthToken().then((tok) => {
+    // A boot race can resolve EMPTY (backend hadn't written the token file yet); memoizing that
+    // left the renderer auth-dead until a manual reload (ENG-207). Empty = not an answer; retry.
+    if (!tok) _authTokenPromise = null;
+    return tok;
+  });
   return _authTokenPromise;
 }
 
-// Install a global fetch interceptor so every fetch(API_BASE + ...)
-// call site gets the Authorization header without touching each site.
-// Covers the analytics, settings, agents, dashboards, etc. fetches.
-// Only applies to requests that target our own API_BASE — pass-through
-// for every other URL (3rd-party APIs, asset CDNs, etc.).
-//
-// Layered on top of the auth-injection: a tiny in-flight dedupe + 1s
-// success cache for GETs. The onboarding flow + dashboard load fire the
-// same `GET /api/agents/sessions/<id>` / `GET /api/skills/list` /
-// `GET /api/skills/workspace/<id>` two-to-five times in quick
-// succession when components mount near-simultaneously — without
-// dedupe we paid a full roundtrip every time. With this in place the
-// second-through-Nth call inside a 1 s window either piggybacks on
-// the in-flight promise OR reads a freshly-cached Response. Cache is
-// keyed by `METHOD URL`, scoped to GET only (mutations always fall
-// through), and a Response.clone() per consumer keeps each caller's
-// body stream independent. Non-2xx responses are NOT cached so a
-// transient 5xx can't poison the next click.
+// Self-heal: if our backend calls start failing with a network error (the renderer is pinned to a stale/wrong port), re-query the live port and reload once onto it. Guarded to one attempt per page-load and only when the live port actually differs, so a genuinely-down backend can't cause a reload loop.
+let _portHealTried = false;
+function _maybeHealBackendPort(): void {
+  if (_portHealTried) return;
+  try {
+    const ow = (window as any).openswarm;
+    const live = ow && typeof ow.getBackendPortLive === 'function' ? ow.getBackendPortLive() : null;
+    if (typeof live === 'number' && live > 0 && live !== port) {
+      _portHealTried = true;
+      window.location.reload();
+    }
+  } catch {
+    /* never let a heal attempt throw into the fetch path */
+  }
+}
+
+// Global fetch interceptor: attaches bearer for our API + dedupes/caches GETs in a 1s window. Cache is keyed `METHOD URL`, GET-only (mutations pass through); non-2xx never cached.
 const _inflightFetches = new Map<string, Promise<Response>>();
 const _cachedFetches = new Map<string, { resp: Response; expiresAt: number }>();
 const _GET_CACHE_TTL_MS = 1000;
@@ -71,14 +85,39 @@ function _installAuthFetchInterceptor() {
   (window as any).__OPENSWARM_FETCH_PATCHED__ = true;
 
   const originalFetch = window.fetch.bind(window);
+  // Reachability probe uses the RAW fetch: any HTTP response (401 included) proves the backend
+  // is back, and it must never recurse into the retry/dedupe logic below.
+  setBackendProber(() => originalFetch(`http://${host}:${port}/`, { signal: AbortSignal.timeout(2000), cache: 'no-store' }));
+
+  // Loopback calls answer in ms; anything past this is a dead/wedged backend, and an unbounded
+  // hang here is exactly the silent forever-spinner class (ENG-241). Generous enough for a big
+  // .swarm export, still bounded. Callers with their own AbortSignal keep it via AbortSignal.any.
+  const ATTEMPT_TIMEOUT_MS = 30000;
+  // Spans the measured ~4.2s packaged-backend respawn (kill-to-listening), so a GET fired the
+  // instant the backend dies succeeds on the last attempt instead of surfacing a one-off error.
+  const GET_RETRY_DELAYS_MS = [500, 1500, 2600];
+  const isTransientStatus = (s: number) => s === 502 || s === 503 || s === 504;
+
+  const attemptInit = (finalInit: RequestInit | undefined): RequestInit => {
+    const timeout = AbortSignal.timeout(ATTEMPT_TIMEOUT_MS);
+    const callerSignal = finalInit?.signal;
+    return { ...(finalInit ?? {}), signal: callerSignal ? AbortSignal.any([callerSignal, timeout]) : timeout };
+  };
+
+  // Anything on loopback that hasn't answered in 8s is stalled, not slow; ask the prober rather than
+  // waiting out the attempt timeout, so a squatted/wedged port surfaces in seconds (ENG-242).
+  const STALL_MS = 8000;
+  const withStallWatch = async (run: () => Promise<Response>): Promise<Response> => {
+    const stall = setTimeout(() => noteRequestStalled(), STALL_MS);
+    try { return await run(); } finally { clearTimeout(stall); }
+  };
+
   window.fetch = async function patchedFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     try {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : (input as Request).url;
-      // Only attach token for our own API. Everything else flows through.
       const isOurApi = url.startsWith(API_BASE) || url.startsWith(`http://${host}:${port}/`);
       if (!isOurApi) return originalFetch(input, init);
 
-      // Don't override an explicit Authorization the caller already set.
       const existingHeaders = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
       const callerSetAuth = existingHeaders.has('Authorization') || existingHeaders.has('authorization');
 
@@ -96,11 +135,18 @@ function _installAuthFetchInterceptor() {
         ?? (input instanceof Request ? input.method : 'GET')
       ).toUpperCase();
 
-      // Only GET is safe to dedupe + cache. POST/PUT/PATCH/DELETE have
-      // side effects — collapsing two intentional calls (e.g. user
-      // double-clicked Send) would be wrong, so we always pass through.
+      // Mutations never auto-retry (not idempotent) and keep their own timing (some POSTs are
+      // legitimately slow); they still feed the reachability signal so the UI stays honest.
       if (method !== 'GET') {
-        return originalFetch(input, finalInit);
+        try {
+          const resp = await withStallWatch(() => originalFetch(input, finalInit));
+          noteBackendSuccess();
+          return resp;
+        } catch (err) {
+          noteBackendFailure();
+          _maybeHealBackendPort();
+          throw err;
+        }
       }
 
       const cacheKey = `GET ${url}`;
@@ -118,7 +164,36 @@ function _installAuthFetchInterceptor() {
         return resp.clone();
       }
 
-      const promise = originalFetch(input, finalInit).then((resp) => {
+      // Bounded retry: a backend respawn (measured ~4.2s door-to-door) or a transient 5xx must
+      // not permanently fail an idempotent read; a genuinely dead backend fails fast and flips
+      // the reachability signal instead of hanging forever.
+      const runWithRetry = async (): Promise<Response> => {
+        let lastErr: unknown = null;
+        for (let attempt = 0; attempt <= GET_RETRY_DELAYS_MS.length; attempt++) {
+          try {
+            const resp = await withStallWatch(() => originalFetch(input, attemptInit(finalInit)));
+            if (isTransientStatus(resp.status) && attempt < GET_RETRY_DELAYS_MS.length) {
+              await new Promise((r) => setTimeout(r, GET_RETRY_DELAYS_MS[attempt]));
+              continue;
+            }
+            noteBackendSuccess();
+            return resp;
+          } catch (err) {
+            lastErr = err;
+            // A caller-driven abort is a real answer, never something to retry through.
+            if (finalInit?.signal?.aborted) throw err;
+            if (attempt < GET_RETRY_DELAYS_MS.length) {
+              await new Promise((r) => setTimeout(r, GET_RETRY_DELAYS_MS[attempt]));
+              continue;
+            }
+          }
+        }
+        noteBackendFailure();
+        _maybeHealBackendPort();
+        throw lastErr;
+      };
+
+      const promise = runWithRetry().then((resp) => {
         if (resp.ok) {
           _cachedFetches.set(cacheKey, {
             resp: resp.clone(),
@@ -134,15 +209,13 @@ function _installAuthFetchInterceptor() {
       } finally {
         _inflightFetches.delete(cacheKey);
       }
-    } catch {
+    } catch (err) {
+      // Interceptor plumbing must never turn a workable request into a failure; fall through raw.
+      if (err instanceof TypeError || (err as Error)?.name === 'AbortError' || (err as Error)?.name === 'TimeoutError') throw err;
       return originalFetch(input, init);
     }
   };
 }
 
-// Call immediately on module load — config.ts is imported by the main
-// entry point, so this runs before any component-level fetch.
 _installAuthFetchInterceptor();
-// Kick off token resolution in the background so it's warm by the
-// time the first request goes out.
 ensureAuthToken();

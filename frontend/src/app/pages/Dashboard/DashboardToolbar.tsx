@@ -3,25 +3,27 @@ import Box from '@mui/material/Box';
 import Typography from '@mui/material/Typography';
 import InputBase from '@mui/material/InputBase';
 import CircularProgress from '@mui/material/CircularProgress';
-import Tooltip, { tooltipClasses } from '@mui/material/Tooltip';
+import Snackbar from '@mui/material/Snackbar';
 import Icon from '@mui/material/Icon';
-import { styled } from '@mui/material/styles';
-import AddIcon from '@mui/icons-material/Add';
-import GridViewRoundedIcon from '@mui/icons-material/GridViewRounded';
-import StickyNote2OutlinedIcon from '@mui/icons-material/StickyNote2Outlined';
-import HistoryRoundedIcon from '@mui/icons-material/HistoryRounded';
-import LanguageIcon from '@mui/icons-material/Language';
+
+import DesktopSpawnPill from './desktop/DesktopSpawnPill';
 import SearchIcon from '@mui/icons-material/Search';
 import { motion } from 'framer-motion';
 import ChatInput from '@/app/pages/AgentChat/ChatInput';
-import type { ContextPath } from '@/app/components/DirectoryBrowser';
-import { useElementSelection } from '@/app/components/ElementSelectionContext';
-import { useClaudeTokens } from '@/shared/styles/ThemeContext';
+import { EmptyState } from '@/app/components/feedback/Loading';
+import type { ContextPath } from '@/app/components/editor/DirectoryBrowser';
+import SchedulePopover from '@/app/pages/Workflows/SchedulePopover';
+import { openWorkflowCard, fetchAllRuns, upsertRun } from '@/shared/state/workflowsSlice';
+import { addWorkflowCard, openWorkflowsApp, closeWorkflowsApp, WORKFLOWS_HUB_ID } from '@/shared/state/dashboardLayoutSlice';
+import { useElementSelection } from '@/app/components/editor/ElementSelectionContext';
+import { useClaudeTokens, DarkTokensScope } from '@/shared/styles/ThemeContext';
 import { useAppDispatch, useAppSelector } from '@/shared/hooks';
-import { searchHistory, clearHistorySearch } from '@/shared/state/agentsSlice';
-import { updateSettings, AppSettings } from '@/shared/state/settingsSlice';
+import { searchHistory, clearHistorySearch, deleteSession, renameSession } from '@/shared/state/agentsSlice';
+import { openCardContextMenu } from './desktop/openCardContextMenu';
+import { displaySessionName } from '@/shared/state/sessionDisplay';
+import { updateSettingsPatch, AppSettings } from '@/shared/state/settingsSlice';
 import { store } from '@/shared/state/store';
-import type { ClaudeTokens } from '@/shared/styles/claudeTokens';
+import { API_BASE, getAuthToken } from '@/shared/config';
 import type { Output } from '@/shared/state/outputsSlice';
 
 interface Props {
@@ -37,39 +39,23 @@ interface Props {
     forcedTools?: string[],
     attachedSkills?: Array<{ id: string; name: string; content: string }>,
     selectedBrowserIds?: string[],
+    selectedAppIds?: string[],
   ) => void;
-  onAddView: (outputId: string) => void;
+  onAddView: (outputId: string, opts?: { newInstance?: boolean }) => void;
+  onOpenApplications: () => void;
   onHistoryResume: (sessionId: string) => void;
   onAddBrowser: () => void;
-  onAddNote: () => void;
   dashboardId?: string;
   newAgentBounce?: boolean;
+  canvasEmpty?: boolean;
   onNewAgentBounceEnd?: () => void;
+  // Text to seed the composer with when it opens (starter-prompt click).
+  prefillPrompt?: string;
+  // Mode to open the composer in (e.g. 'view-builder' for a Build starter).
+  prefillMode?: string;
 }
 
-const TOOLBAR_OWNER_ID = '__toolbar__';
-const BTN = 44;
-
-const WarmTooltip = styled(
-  ({ className, ...props }: React.ComponentProps<typeof Tooltip> & { className?: string }) => (
-    <Tooltip {...props} classes={{ popper: className }} />
-  )
-)<{ tokens: ClaudeTokens }>(({ tokens: c }) => ({
-  [`& .${tooltipClasses.tooltip}`]: {
-    backgroundColor: c.bg.inverse,
-    color: c.text.inverse,
-    fontFamily: c.font.sans,
-    fontSize: '0.78rem',
-    fontWeight: 500,
-    padding: '6px 12px',
-    borderRadius: c.radius.md,
-    boxShadow: c.shadow.md,
-    letterSpacing: '0.01em',
-  },
-  [`& .${tooltipClasses.arrow}`]: {
-    color: c.bg.inverse,
-  },
-}));
+export const TOOLBAR_OWNER_ID = '__toolbar__';
 
 const MotionBox = motion.div;
 
@@ -88,7 +74,7 @@ function formatRelativeTime(dateStr: string | null): string {
 }
 
 const DashboardToolbar = React.forwardRef<HTMLDivElement, Props>(
-  ({ inputOpen, onNewAgent, onCancel, onSend, onAddView, onHistoryResume, onAddBrowser, onAddNote, dashboardId, newAgentBounce, onNewAgentBounceEnd }, ref) => {
+  ({ inputOpen, onNewAgent, onCancel, onSend, onAddView, onOpenApplications, onHistoryResume, onAddBrowser, dashboardId, newAgentBounce, canvasEmpty, onNewAgentBounceEnd, prefillPrompt, prefillMode }, ref) => {
     const c = useClaudeTokens();
     const dispatch = useAppDispatch();
     const elementSelection = useElementSelection();
@@ -101,44 +87,65 @@ const DashboardToolbar = React.forwardRef<HTMLDivElement, Props>(
     const defaultThinkingLevel = useAppSelector((s) => s.settings.data.default_thinking_level);
     const settingsLoaded = useAppSelector((s) => s.settings.loaded);
     const [mode, setMode] = useState(defaultMode || 'agent');
-    const [model, setModel] = useState(defaultModel || 'sonnet');
+    const [model, setModel] = useState(defaultModel || 'opus-5');
     const [thinkingLevel, setThinkingLevel] = useState<'off' | 'low' | 'medium' | 'high' | 'auto'>(defaultThinkingLevel || 'auto');
-    // Snap to the persisted Settings defaults as soon as they arrive from the
-    // backend. Without the settingsLoaded guard, the effect fires against the
-    // Redux initialState ('sonnet') before the real default has loaded, and
-    // the settingsApplied flag then locks out the real default for the rest
-    // of the session — so new chats spawn under the stale value.
+    // Snap to the persisted Settings defaults as soon as they arrive from the backend. Without the settingsLoaded guard, the effect fires against the Redux initialState ('sonnet') before the real default has loaded, and the settingsApplied flag then locks out the real default for the rest of the session, so new chats spawn under the stale value.
     const settingsApplied = useRef(false);
     useEffect(() => {
       if (settingsLoaded && !settingsApplied.current) {
         setMode(defaultMode || 'agent');
-        setModel(defaultModel || 'sonnet');
+        setModel(defaultModel || 'opus-5');
         setThinkingLevel(defaultThinkingLevel || 'auto');
         settingsApplied.current = true;
       }
     }, [settingsLoaded, defaultMode, defaultModel, defaultThinkingLevel]);
-    // Reset to the current Settings defaults each time the toolbar reopens
-    // for a new compose session, so the user's in-session model/mode picks
-    // don't leak into the next new-chat draft.
+    // Ghost-text predictions: what the user might type next, in their own voice. Fetched once per app
+    // load (cached), then one is shown at a time and cycled while the composer sits idle+empty. Empty
+    // list (no signal / no provider / error) just leaves the static "Ask me to do anything..." placeholder.
+    const [ghostList, setGhostList] = useState<string[]>([]);
+    const ghostFetchedRef = useRef(false);
+    useEffect(() => {
+      if (!inputOpen || ghostFetchedRef.current) return;
+      ghostFetchedRef.current = true;
+      (async () => {
+        try {
+          const tok = (() => { try { return getAuthToken(); } catch { return ''; } })();
+          const headers: Record<string, string> = {};
+          if (tok) headers['Authorization'] = `Bearer ${tok}`;
+          const resp = await fetch(`${API_BASE}/agents/predict-prompts?count=5`, { headers });
+          if (!resp.ok) return;
+          const data = await resp.json();
+          if (Array.isArray(data.suggestions)) setGhostList(data.suggestions.filter((s: unknown) => typeof s === 'string' && s));
+        } catch { /* fail open: keep the static placeholder */ }
+      })();
+    }, [inputOpen]);
+    // ONE stable suggestion, never a rotating carousel: cycling guesses every few seconds reads as
+    // "the app is throwing darts." The backend only returns anything when it has real usage history to
+    // predict from (see predict_prompts.py), so an empty list just leaves the neutral placeholder.
+    const ghostSuggestion = ghostList.length ? ghostList[0] : undefined;
+
+    // Reset defaults on each new compose session so in-session picks don't leak into the next new-chat draft.
     const prevInputOpen = useRef(false);
     useEffect(() => {
       if (settingsLoaded && inputOpen && !prevInputOpen.current) {
         setMode(defaultMode || 'agent');
-        setModel(defaultModel || 'sonnet');
+        setModel(defaultModel || 'opus-5');
         setThinkingLevel(defaultThinkingLevel || 'auto');
       }
       prevInputOpen.current = inputOpen;
     }, [inputOpen, settingsLoaded, defaultMode, defaultModel, defaultThinkingLevel]);
+    // Prefill-driven mode: a Build starter opens the composer in App Builder mode ('view-builder'); a non-Build starter (no prefillMode) falls back to the default. Gated on inputOpen + declared last so it wins the reset effects above regardless of settings-load timing. A later manual pick survives because none of these deps change on a pick.
+    useEffect(() => {
+      if (!inputOpen || !settingsLoaded) return;
+      setMode(prefillMode || defaultMode || 'agent');
+    }, [prefillMode, inputOpen, settingsLoaded, defaultMode]);
 
-    // Picking a model/mode/thinking-level in the toolbar writes through to
-    // the global default. Without this, the reopen-reset effect above
-    // would snap back to the old default the next time the user opens the
-    // toolbar, ignoring what they last picked.
+    // Writes toolbar picks through to global default; otherwise the reopen-reset effect would snap back next open.
     const promoteToDefault = useCallback(<K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
       const current = store.getState().settings;
       if (!current.loaded) return;
       if (current.data[key] === value) return;
-      dispatch(updateSettings({ ...current.data, [key]: value }));
+      dispatch(updateSettingsPatch({ [key]: value }));
     }, [dispatch]);
 
     const handleModeChange = useCallback((newMode: string) => {
@@ -155,33 +162,20 @@ const DashboardToolbar = React.forwardRef<HTMLDivElement, Props>(
       setThinkingLevel(level);
       promoteToDefault('default_thinking_level', level);
     }, [promoteToDefault]);
-    const [viewPickerOpen, setViewPickerOpen] = useState(false);
-    const [viewSearch, setViewSearch] = useState('');
     const [historyOpen, setHistoryOpen] = useState(false);
     const [historyQuery, setHistoryQuery] = useState('');
-    const shortcut = useAppSelector((s) => s.settings.data.new_agent_shortcut);
+    const [popoverMode, setPopoverMode] = useState<'search' | 'runs' | 'schedule'>('search');
+    const [expandToast, setExpandToast] = useState<string | null>(null);
     const outputs = useAppSelector((s) => s.outputs.items);
     const historySearch = useAppSelector((s) => s.agents.historySearch);
+    const allRuns = useAppSelector((s) => s.workflows.allRuns);
+    const allRunsLoading = useAppSelector((s) => s.workflows.allRunsLoading);
+    const workflowItems = useAppSelector((s) => s.workflows.items);
+    // Parked counts as not-showing, so the pill restores the window instead of throwing its state away.
+    const workflowsHubOpen = useAppSelector((s) => Boolean(s.dashboardLayout.workflowsHub) && !s.dashboardLayout.minimizedCards[WORKFLOWS_HUB_ID]);
 
     const outputList = useMemo(() => Object.values(outputs), [outputs]);
-    const filteredOutputs = useMemo(() => {
-      if (!viewSearch.trim()) return outputList;
-      const q = viewSearch.toLowerCase();
-      return outputList.filter(
-        (o) => o.name.toLowerCase().includes(q) || o.description.toLowerCase().includes(q),
-      );
-    }, [outputList, viewSearch]);
 
-    const shortcutLabel = shortcut
-      .split('+')
-      .map((p) => {
-        if (p === 'Meta') return '⌘';
-        if (p === 'Ctrl') return 'Ctrl';
-        if (p === 'Alt') return '⌥';
-        if (p === 'Shift') return '⇧';
-        return p.toUpperCase();
-      })
-      .join('');
 
     React.useImperativeHandle(ref, () => containerRef.current!, []);
 
@@ -193,8 +187,9 @@ const DashboardToolbar = React.forwardRef<HTMLDivElement, Props>(
         forcedTools?: string[],
         attachedSkills?: Array<{ id: string; name: string; content: string }>,
         selectedBrowserIds?: string[],
+        selectedAppIds?: string[],
       ) => {
-        onSend(message, mode, model, images, contextPaths, forcedTools, attachedSkills, selectedBrowserIds);
+        onSend(message, mode, model, images, contextPaths, forcedTools, attachedSkills, selectedBrowserIds, selectedAppIds);
       },
       [onSend, mode, model],
     );
@@ -208,52 +203,44 @@ const DashboardToolbar = React.forwardRef<HTMLDivElement, Props>(
     const handleDismiss = useCallback(() => {
       if (historyOpen) {
         handleCloseHistory();
-      } else if (viewPickerOpen) {
-        setViewPickerOpen(false);
-        setViewSearch('');
       } else {
         onCancel();
       }
-    }, [historyOpen, viewPickerOpen, onCancel, handleCloseHistory]);
+    }, [historyOpen, onCancel, handleCloseHistory]);
 
-    const handleSelectView = useCallback((output: Output) => {
-      onAddView(output.id);
-      setViewPickerOpen(false);
-      setViewSearch('');
-    }, [onAddView]);
-
-    const handleOpenViewPicker = useCallback(() => {
-      if (viewPickerOpen) {
-        setViewPickerOpen(false);
-        setViewSearch('');
-        return;
-      }
-      setHistoryOpen(false);
-      setHistoryQuery('');
-      dispatch(clearHistorySearch());
-      setViewPickerOpen(true);
-      setViewSearch('');
-    }, [viewPickerOpen, dispatch]);
-
+    // Opens the History popover on Chat history, with a tab to the Scheduled tasks run log. The calendar is a separate destination reached via the Schedule pill, never from here.
     const handleOpenHistory = useCallback(() => {
       if (historyOpen) {
         setHistoryOpen(false);
-        setHistoryQuery('');
-        dispatch(clearHistorySearch());
         return;
       }
-      setViewPickerOpen(false);
-      setViewSearch('');
+      setPopoverMode('search');
       setHistoryOpen(true);
-      setHistoryQuery('');
-      dispatch(clearHistorySearch());
-      dispatch(searchHistory({ q: '', limit: HISTORY_PAGE_SIZE, offset: 0, dashboardId }));
-    }, [historyOpen, dispatch, dashboardId]);
+    }, [historyOpen]);
 
     const handleHistorySelect = useCallback((sessionId: string) => {
       onHistoryResume(sessionId);
       handleCloseHistory();
     }, [onHistoryResume, handleCloseHistory]);
+
+    const handleHistoryContextMenu = useCallback((e: React.MouseEvent, entry: { id: string; name: string }) => {
+      openCardContextMenu(e, {
+        rename: { value: displaySessionName(entry.name), onCommit: (name) => { void dispatch(renameSession({ sessionId: entry.id, name })); } },
+        items: [
+          { label: 'Resume chat', onClick: () => handleHistorySelect(entry.id) },
+          { kind: 'separator' },
+          {
+            label: 'Delete chat',
+            danger: true,
+            onClick: () => {
+              void dispatch(deleteSession({ sessionId: entry.id })).then(() => {
+                dispatch(searchHistory({ q: historyQuery, limit: HISTORY_PAGE_SIZE, offset: 0 }));
+              });
+            },
+          },
+        ],
+      });
+    }, [dispatch, handleHistorySelect, historyQuery]);
 
     const handleHistoryLoadMore = useCallback(() => {
       if (historySearch.loading || !historySearch.hasMore) return;
@@ -261,23 +248,22 @@ const DashboardToolbar = React.forwardRef<HTMLDivElement, Props>(
         q: historyQuery,
         limit: HISTORY_PAGE_SIZE,
         offset: historySearch.results.length,
-        dashboardId,
       }));
-    }, [dispatch, historyQuery, historySearch.loading, historySearch.hasMore, historySearch.results.length, dashboardId]);
+    }, [dispatch, historyQuery, historySearch.loading, historySearch.hasMore, historySearch.results.length]);
 
-    const isExpanded = inputOpen || viewPickerOpen || historyOpen;
+    const isExpanded = inputOpen || historyOpen;
 
     const autoSelectOnNew = useAppSelector((s) => s.settings.data.auto_select_mode_on_new_agent);
     const prevInputOpenRef = useRef(inputOpen);
     useEffect(() => {
+      // Collapsing the composer drops the selecting cursor but KEEPS the selected elements, so they persist across collapse/reopen like the draft text does. The selection is cleared on send via ChatInput's clearOwnerElements(ownerId).
       if (prevInputOpenRef.current && !inputOpen && elementSelection) {
-        elementSelection.clearOwnerElements(TOOLBAR_OWNER_ID);
         if (elementSelection.selectMode && elementSelection.activeOwnerId === TOOLBAR_OWNER_ID) {
           elementSelection.setSelectMode(false);
         }
       }
+      // Re-arm select mode on reopen without wiping any in-progress selection (mirrors the selector button, which only clears when switching owners).
       if (!prevInputOpenRef.current && inputOpen && autoSelectOnNew && elementSelection) {
-        elementSelection.clearOwnerElements(TOOLBAR_OWNER_ID);
         elementSelection.setActiveOwnerId(TOOLBAR_OWNER_ID);
         elementSelection.setExcludeSelectId(null);
         elementSelection.setSelectMode(true);
@@ -320,7 +306,8 @@ const DashboardToolbar = React.forwardRef<HTMLDivElement, Props>(
         if (Math.abs(dx) > DRAG_THRESHOLD || Math.abs(dy) > DRAG_THRESHOLD) return;
 
         const el = target instanceof Element ? target : (target as Node).parentElement;
-        if (el?.closest('[role="dialog"], [role="presentation"], .MuiModal-root, .MuiPopover-root')) {
+
+        if (el?.closest('[role="dialog"], [role="presentation"], .MuiModal-root, .MuiPopover-root, [data-toolbar-pills]')) {
           return;
         }
         if (elementSelection?.selectMode && el?.closest('[data-select-type]')) {
@@ -341,12 +328,6 @@ const DashboardToolbar = React.forwardRef<HTMLDivElement, Props>(
     }, [isExpanded, handleDismiss, elementSelection?.selectMode]);
 
     useEffect(() => {
-      if (viewPickerOpen) {
-        setTimeout(() => searchInputRef.current?.focus(), 60);
-      }
-    }, [viewPickerOpen]);
-
-    useEffect(() => {
       if (historyOpen) {
         setTimeout(() => historyInputRef.current?.focus(), 60);
       }
@@ -356,7 +337,7 @@ const DashboardToolbar = React.forwardRef<HTMLDivElement, Props>(
       const handleKey = (e: KeyboardEvent) => {
         if (e.metaKey && e.key.toLowerCase() === 'm' && !e.ctrlKey && !e.shiftKey && !e.altKey) {
           e.preventDefault();
-          handleOpenViewPicker();
+          onOpenApplications();
         }
         if (e.metaKey && e.key.toLowerCase() === 'o' && !e.ctrlKey && !e.shiftKey && !e.altKey) {
           e.preventDefault();
@@ -367,17 +348,30 @@ const DashboardToolbar = React.forwardRef<HTMLDivElement, Props>(
           onAddBrowser();
         }
       };
+      // The desktop dock's History tile opens the same popover as Cmd+O.
+      const handleOpenHistoryEvent = () => handleOpenHistory();
       window.addEventListener('keydown', handleKey);
-      return () => window.removeEventListener('keydown', handleKey);
-    }, [handleOpenViewPicker, handleOpenHistory, onAddBrowser]);
+      window.addEventListener('openswarm:open-history', handleOpenHistoryEvent);
+      return () => {
+        window.removeEventListener('keydown', handleKey);
+        window.removeEventListener('openswarm:open-history', handleOpenHistoryEvent);
+      };
+    }, [onOpenApplications, handleOpenHistory, onAddBrowser]);
 
+    // No dashboardId: chat history is global, so a chat you started on another dashboard is still findable here.
     useEffect(() => {
       if (!historyOpen) return;
       const timer = setTimeout(() => {
-        dispatch(searchHistory({ q: historyQuery, limit: HISTORY_PAGE_SIZE, offset: 0, dashboardId }));
+        dispatch(searchHistory({ q: historyQuery, limit: HISTORY_PAGE_SIZE, offset: 0 }));
       }, 300);
       return () => clearTimeout(timer);
-    }, [historyQuery, historyOpen, dispatch, dashboardId]);
+    }, [historyQuery, historyOpen, dispatch]);
+
+    useEffect(() => {
+      if (historyOpen && popoverMode === 'runs') {
+        dispatch(fetchAllRuns(200));
+      }
+    }, [historyOpen, popoverMode, dispatch]);
 
     const handleHistoryScroll = useCallback(() => {
       const el = historyListRef.current;
@@ -387,9 +381,9 @@ const DashboardToolbar = React.forwardRef<HTMLDivElement, Props>(
       }
     }, [handleHistoryLoadMore]);
 
-    const placeholderItems: Array<{ icon: typeof StickyNote2OutlinedIcon; label: string; sub: string }> = [];
 
     return (
+      <>
       <MotionBox
         ref={containerRef}
         layout
@@ -397,468 +391,101 @@ const DashboardToolbar = React.forwardRef<HTMLDivElement, Props>(
         style={{
           display: 'flex',
           flexDirection: 'column',
-          background: c.bg.surface,
-          border: `1px solid ${c.border.subtle}`,
+          // Drop toolbar card chrome when popover is open (popover supplies its own surface) and when
+          // collapsed (the spawn pill carries its own dark glass). The open composer wears the same
+          // desktop dark glass as the rest of the shell.
+          background: historyOpen ? 'transparent' : inputOpen ? 'rgba(22,12,34,0.82)' : 'transparent',
+          backdropFilter: inputOpen && !historyOpen ? 'blur(20px) saturate(160%)' : undefined,
+          WebkitBackdropFilter: inputOpen && !historyOpen ? 'blur(20px) saturate(160%)' : undefined,
+          border: '1px solid transparent',
           borderRadius: `${c.radius.xl}px`,
-          boxShadow: c.shadow.lg,
-          padding: isExpanded ? '6px' : '5px',
+          boxShadow: historyOpen || !isExpanded ? 'none' : '0 12px 32px rgba(0,0,0,0.4)',
+          padding: isExpanded ? '6px' : '0px',
           userSelect: 'none' as const,
-          overflow: inputOpen || newAgentBounce ? 'visible' : 'hidden',
-          width: viewPickerOpen ? 580 : isExpanded ? 540 : undefined,
+          // Only the view picker needs clipping (it scrolls its own list); anything else clipped the collapsed spawn pill's drop shadow flat against its own border box.
+          overflow: 'visible',
+          // historyOpen: width owned by SchedulePopover; leave undefined so framer-motion measures intrinsic size.
+          width: historyOpen ? undefined : isExpanded ? 540 : undefined,
         }}
       >
-        {inputOpen ? (
-          // data-onboarding-scope="dock" lets the AC's per-agent-selector
-          // resolver prefer this chat input (the new-agent dock that
-          // appears after clicking +) over any existing agent-card's
-          // chat input. Without this, AC would route to the most
-          // recently-spawned agent-card, which is usually the wrong
-          // target on step 5/6 (where the "new agent" is the dock draft).
+        {inputOpen && !historyOpen ? (
+          // historyOpen wins over the composer: clicking Schedule closes the composer via onCancel(), but that's a parent-state update that lands a render late, so without this guard the composer kept covering the calendar (the "Schedule does nothing" bug). data-onboarding-scope="dock" makes AC's per-agent resolver prefer this dock chat input over existing agent cards.
           <div
             data-onboarding-scope="dock"
             style={{ width: '100%', minHeight: 56, paddingBottom: 0, marginBottom: -4 }}
           >
-            <ChatInput
-              onSend={handleSend}
-              mode={mode}
-              onModeChange={handleModeChange}
-              model={model}
-              onModelChange={handleModelChange}
-              embedded
-              autoFocus
-              sessionId={TOOLBAR_OWNER_ID}
-              thinkingLevel={thinkingLevel}
-              onThinkingLevelChange={handleThinkingLevelChange}
-            />
+            <DarkTokensScope>
+              <ChatInput
+                onSend={handleSend}
+                mode={mode}
+                onModeChange={handleModeChange}
+                model={model}
+                onModelChange={handleModelChange}
+                embedded
+                autoFocus
+                sessionId={TOOLBAR_OWNER_ID}
+                thinkingLevel={thinkingLevel}
+                onThinkingLevelChange={handleThinkingLevelChange}
+                prefillPrompt={prefillPrompt}
+                placeholderOverride="Ask me to do anything..."
+                ghostSuggestion={ghostSuggestion}
+              />
+            </DarkTokensScope>
           </div>
         ) : historyOpen ? (
           <div style={{ width: '100%' }}>
-            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, px: 1.5, py: 1 }}>
-              <SearchIcon sx={{ fontSize: 18, color: c.text.muted }} />
-              <InputBase
-                inputRef={historyInputRef}
-                value={historyQuery}
-                onChange={(e) => setHistoryQuery(e.target.value)}
-                placeholder="Search past chats..."
-                sx={{
-                  flex: 1,
-                  fontSize: '0.85rem',
-                  color: c.text.primary,
-                  fontFamily: c.font.sans,
-                  '& input::placeholder': { color: c.text.ghost, opacity: 1 },
-                }}
-              />
-              {historySearch.loading && historySearch.results.length === 0 && (
-                <CircularProgress size={16} sx={{ color: c.text.muted }} />
-              )}
-            </Box>
-            <Box
-              ref={historyListRef}
-              onScroll={handleHistoryScroll}
-              sx={{
-                maxHeight: 320,
-                overflow: 'auto',
-                borderTop: `1px solid ${c.border.subtle}`,
-                '&::-webkit-scrollbar': { width: 4 },
-                '&::-webkit-scrollbar-track': { background: 'transparent' },
-                '&::-webkit-scrollbar-thumb': { background: c.border.medium, borderRadius: 2 },
-                scrollbarWidth: 'thin',
-                scrollbarColor: `${c.border.medium} transparent`,
+            <SchedulePopover
+              mode={popoverMode}
+              onModeChange={setPopoverMode}
+              hideTopChrome
+              chatHistoryOnly
+              historyResults={historySearch.results.map((e) => ({ id: e.id, name: e.name, closed_at: e.closed_at }))}
+              historyLoading={historySearch.loading}
+              historyQuery={historyQuery}
+              onHistoryQueryChange={setHistoryQuery}
+              onHistorySelect={handleHistorySelect}
+              onHistoryContextMenu={handleHistoryContextMenu}
+              onNewChat={() => { handleCloseHistory(); onNewAgent(); }}
+              onWorkflowSelect={(wid) => {
+                dispatch(openWorkflowsApp({ workflowId: wid }));
+                handleCloseHistory();
               }}
-            >
-              {historySearch.results.length === 0 && !historySearch.loading ? (
-                <Box sx={{ px: 2, py: 3, textAlign: 'center' }}>
-                  <Typography sx={{ fontSize: '0.82rem', color: c.text.muted }}>
-                    {historyQuery ? 'No matching chats' : 'No chat history yet'}
-                  </Typography>
-                </Box>
-              ) : (
-                <>
-                  {historySearch.results.map((entry) => (
-                    <Box
-                      key={entry.id}
-                      onClick={() => handleHistorySelect(entry.id)}
-                      sx={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 1.5,
-                        px: 1.5,
-                        py: 0.9,
-                        cursor: 'pointer',
-                        transition: 'background-color 0.1s',
-                        '&:hover': { bgcolor: c.bg.elevated },
-                      }}
-                    >
-                      <Typography
-                        sx={{
-                          fontSize: '0.82rem',
-                          fontWeight: 500,
-                          color: c.text.primary,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                          flex: 1,
-                          minWidth: 0,
-                        }}
-                      >
-                        {entry.name}
-                      </Typography>
-                      <Typography
-                        sx={{
-                          fontSize: '0.7rem',
-                          color: c.text.ghost,
-                          flexShrink: 0,
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        {formatRelativeTime(entry.closed_at)}
-                      </Typography>
-                    </Box>
-                  ))}
-                  {historySearch.loading && historySearch.results.length > 0 && (
-                    <Box sx={{ display: 'flex', justifyContent: 'center', py: 1.5 }}>
-                      <CircularProgress size={16} sx={{ color: c.text.muted }} />
-                    </Box>
-                  )}
-                </>
-              )}
-            </Box>
-          </div>
-        ) : viewPickerOpen ? (
-          <div style={{ width: '100%' }}>
-            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, px: 1.5, py: 1 }}>
-              <SearchIcon sx={{ fontSize: 18, color: c.text.muted }} />
-              <InputBase
-                inputRef={searchInputRef}
-                value={viewSearch}
-                onChange={(e) => setViewSearch(e.target.value)}
-                placeholder="Search apps..."
-                sx={{
-                  flex: 1,
-                  fontSize: '0.85rem',
-                  color: c.text.primary,
-                  fontFamily: c.font.sans,
-                  '& input::placeholder': { color: c.text.ghost, opacity: 1 },
-                }}
-              />
-            </Box>
-            <Box
-              sx={{
-                maxHeight: 400,
-                overflow: 'auto',
-                borderTop: `1px solid ${c.border.subtle}`,
-                '&::-webkit-scrollbar': { width: 4 },
-                '&::-webkit-scrollbar-track': { background: 'transparent' },
-                '&::-webkit-scrollbar-thumb': {
-                  background: c.border.medium,
-                  borderRadius: 2,
-                },
-                scrollbarWidth: 'thin',
-                scrollbarColor: `${c.border.medium} transparent`,
+              onExpand={() => {
+                dispatch(openWorkflowsApp());
+                handleCloseHistory();
               }}
-            >
-              {filteredOutputs.length === 0 ? (
-                <Box sx={{ px: 2, py: 3, textAlign: 'center' }}>
-                  <Typography sx={{ fontSize: '0.82rem', color: c.text.muted }}>
-                    {outputList.length === 0 ? 'No apps created yet' : 'No matching apps'}
-                  </Typography>
-                </Box>
-              ) : (
-                filteredOutputs.map((output) => (
-                  <Box
-                    key={output.id}
-                    onClick={() => handleSelectView(output)}
-                    sx={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 1.5,
-                      px: 1.5,
-                      py: 1,
-                      cursor: 'pointer',
-                      transition: 'background-color 0.1s',
-                      '&:hover': { bgcolor: c.bg.elevated },
-                    }}
-                  >
-                    {output.thumbnail ? (
-                      <Box
-                        component="img"
-                        src={output.thumbnail}
-                        alt={output.name}
-                        sx={{
-                          width: 144,
-                          height: 96,
-                          borderRadius: '6px',
-                          objectFit: 'cover',
-                          objectPosition: 'top left',
-                          flexShrink: 0,
-                          border: `1px solid ${c.border.subtle}`,
-                        }}
-                      />
-                    ) : (
-                      <Box
-                        sx={{
-                          width: 144,
-                          height: 96,
-                          borderRadius: '6px',
-                          flexShrink: 0,
-                          border: `1px solid ${c.border.subtle}`,
-                          bgcolor: c.accent.primary + '12',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                        }}
-                      >
-                        <Icon sx={{ fontSize: 32, color: c.accent.primary, opacity: 0.7 }}>
-                          {output.icon || 'view_quilt'}
-                        </Icon>
-                      </Box>
-                    )}
-                    <Box sx={{ flex: 1, minWidth: 0 }}>
-                      <Typography
-                        sx={{
-                          fontSize: '0.82rem',
-                          fontWeight: 500,
-                          color: c.text.primary,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        {output.name}
-                      </Typography>
-                      {output.description && (
-                        <Typography
-                          sx={{
-                            fontSize: '0.72rem',
-                            color: c.text.muted,
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {output.description}
-                        </Typography>
-                      )}
-                    </Box>
-                  </Box>
-                ))
-              )}
-            </Box>
+              allRuns={allRuns}
+              allRunsLoading={allRunsLoading}
+              workflowTitleFor={(wid) => workflowItems[wid]?.title || 'Workflow'}
+              onRunOpen={(run) => {
+                dispatch(openWorkflowsApp({ workflowId: run.workflow_id }));
+                handleCloseHistory();
+              }}
+              historyScrollRef={historyListRef as React.RefObject<HTMLDivElement>}
+              onHistoryScroll={handleHistoryScroll}
+            />
           </div>
-        ) : (
-          <div style={{ display: 'flex', alignItems: 'center', gap: '2px' }}>
-            <WarmTooltip tokens={c} title={`New Agent  ${shortcutLabel}`} placement="top" arrow enterDelay={400}>
-              <Box
-                role="button"
-                aria-label="New Agent"
-                data-onboarding="new-agent-button"
-                tabIndex={0}
-                onClick={() => {
-                  if (newAgentBounce) onNewAgentBounceEnd?.();
-                  onNewAgent();
-                }}
-                sx={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  width: BTN,
-                  height: BTN,
-                  borderRadius: `${c.radius.lg}px`,
-                  bgcolor: c.accent.primary,
-                  color: '#fff',
-                  cursor: 'pointer',
-                  transition: 'background-color 0.15s',
-                  '&:hover': { bgcolor: c.accent.hover },
-                  '&:active': { bgcolor: c.accent.pressed },
-                  ...(newAgentBounce && {
-                    animation: 'new-agent-bounce 1.6s ease-out infinite',
-                    '@keyframes new-agent-bounce': {
-                      '0%':   { transform: 'translateY(0)' },
-                      '15%':  { transform: 'translateY(-10px)' },
-                      '30%':  { transform: 'translateY(0)' },
-                      '42%':  { transform: 'translateY(-4px)' },
-                      '55%':  { transform: 'translateY(0)' },
-                      '100%': { transform: 'translateY(0)' },
-                    },
-                  }),
-                }}
-              >
-                <AddIcon sx={{ fontSize: 20 }} />
-              </Box>
-            </WarmTooltip>
-
-            <WarmTooltip
-              tokens={c}
-              placement="top"
-              arrow
-              enterDelay={200}
-              title={
-                <Box sx={{ textAlign: 'center' }}>
-                  <Box sx={{ fontWeight: 600 }}>Add App  ⌘M</Box>
-                </Box>
-              }
-            >
-              <Box
-                role="button"
-                aria-label="Add App"
-                tabIndex={0}
-                onClick={handleOpenViewPicker}
-                data-onboarding="dashboard-toolbar-apps"
-                sx={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  width: BTN,
-                  height: BTN,
-                  borderRadius: `${c.radius.md}px`,
-                  color: c.text.tertiary,
-                  cursor: 'pointer',
-                  transition: 'opacity 0.15s, background-color 0.15s',
-                  '&:hover': { opacity: 1, bgcolor: c.bg.secondary, color: c.accent.primary },
-                }}
-              >
-                <GridViewRoundedIcon sx={{ fontSize: 22 }} />
-              </Box>
-            </WarmTooltip>
-
-            <WarmTooltip
-              tokens={c}
-              placement="top"
-              arrow
-              enterDelay={200}
-              title={
-                <Box sx={{ textAlign: 'center' }}>
-                  <Box sx={{ fontWeight: 600 }}>Browser  ⌘N</Box>
-                </Box>
-              }
-            >
-              <Box
-                role="button"
-                aria-label="Browser"
-                data-onboarding="browser-button"
-                tabIndex={0}
-                onClick={onAddBrowser}
-                sx={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  width: BTN,
-                  height: BTN,
-                  borderRadius: `${c.radius.md}px`,
-                  color: c.text.tertiary,
-                  cursor: 'pointer',
-                  transition: 'opacity 0.15s, background-color 0.15s',
-                  '&:hover': { opacity: 1, bgcolor: c.bg.secondary, color: c.accent.primary },
-                }}
-              >
-                <LanguageIcon sx={{ fontSize: 22 }} />
-              </Box>
-            </WarmTooltip>
-
-            <WarmTooltip
-              tokens={c}
-              placement="top"
-              arrow
-              enterDelay={200}
-              title={
-                <Box sx={{ textAlign: 'center' }}>
-                  <Box sx={{ fontWeight: 600 }}>History  ⌘O</Box>
-                </Box>
-              }
-            >
-              <Box
-                role="button"
-                aria-label="History"
-                tabIndex={0}
-                onClick={handleOpenHistory}
-                sx={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  width: BTN,
-                  height: BTN,
-                  borderRadius: `${c.radius.md}px`,
-                  color: c.text.tertiary,
-                  cursor: 'pointer',
-                  transition: 'opacity 0.15s, background-color 0.15s',
-                  '&:hover': { opacity: 1, bgcolor: c.bg.secondary, color: c.accent.primary },
-                }}
-              >
-                <HistoryRoundedIcon sx={{ fontSize: 22 }} />
-              </Box>
-            </WarmTooltip>
-
-            <WarmTooltip
-              tokens={c}
-              placement="top"
-              arrow
-              enterDelay={200}
-              title={
-                <Box sx={{ textAlign: 'center' }}>
-                  <Box sx={{ fontWeight: 600 }}>Add note</Box>
-                  <Box sx={{ opacity: 0.6, fontSize: '0.7rem', mt: '1px' }}>Sticky note on the canvas</Box>
-                </Box>
-              }
-            >
-              <Box
-                role="button"
-                aria-label="Add note"
-                tabIndex={0}
-                onClick={onAddNote}
-                sx={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  width: BTN,
-                  height: BTN,
-                  borderRadius: `${c.radius.md}px`,
-                  color: c.text.tertiary,
-                  cursor: 'pointer',
-                  transition: 'opacity 0.15s, background-color 0.15s',
-                  '&:hover': { opacity: 1, bgcolor: c.bg.secondary, color: c.accent.primary },
-                }}
-              >
-                <StickyNote2OutlinedIcon sx={{ fontSize: 22 }} />
-              </Box>
-            </WarmTooltip>
-
-            {placeholderItems.map(({ icon: PlaceholderIcon, label, sub }) => (
-              <WarmTooltip
-                key={label}
-                tokens={c}
-                placement="top"
-                arrow
-                enterDelay={200}
-                title={
-                  <Box sx={{ textAlign: 'center' }}>
-                    <Box sx={{ fontWeight: 600 }}>{label}</Box>
-                    <Box sx={{ opacity: 0.6, fontSize: '0.7rem', mt: '1px' }}>{sub}</Box>
-                  </Box>
-                }
-              >
-                <Box
-                  sx={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    width: BTN,
-                    height: BTN,
-                    borderRadius: `${c.radius.md}px`,
-                    color: c.text.tertiary,
-                    opacity: 0.45,
-                    cursor: 'default',
-                    transition: 'opacity 0.15s, background-color 0.15s',
-                    '&:hover': { opacity: 0.65, bgcolor: c.bg.secondary },
-                  }}
-                >
-                  <PlaceholderIcon sx={{ fontSize: 22 }} />
-                </Box>
-              </WarmTooltip>
-            ))}
-          </div>
+        ) : canvasEmpty ? null : (
+          <DesktopSpawnPill
+            onOpenComposer={() => {
+              if (newAgentBounce) onNewAgentBounceEnd?.();
+              onNewAgent();
+            }}
+            onAddBrowser={onAddBrowser}
+            onAddApp={onOpenApplications}
+            onWorkflows={() => dispatch(workflowsHubOpen ? closeWorkflowsApp() : openWorkflowsApp())}
+            onHistory={handleOpenHistory}
+          />
         )}
       </MotionBox>
+      <Snackbar
+        open={Boolean(expandToast)}
+        autoHideDuration={3000}
+        onClose={() => setExpandToast(null)}
+        message={expandToast || ''}
+        anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}
+      />
+      </>
     );
   },
 );

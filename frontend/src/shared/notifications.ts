@@ -1,13 +1,10 @@
-// Native (Electron / browser) notifications for agent completion.
-//
-// We only fire when the document is hidden — the user has switched away —
-// since a notification while you're staring at the same window would just
-// be noise. Granola/Linear/Raycast all converge on this rule.
-//
-// Permission is requested lazily on first attempted use; subsequent calls
-// no-op gracefully when permission is denied. Click on a notification
-// re-focuses the window and emits a custom event the renderer listens for
-// to deep-link back to the right session.
+// Native notifications for agent completion; fires only when document is hidden (user switched away).
+import { store } from '@/shared/state/store';
+
+function notificationsEnabled(kind: 'agent' | 'workflow'): boolean {
+  const d = store.getState().settings.data as { notify_agent_completion?: boolean; notify_workflow_runs?: boolean };
+  return kind === 'agent' ? d.notify_agent_completion !== false : d.notify_workflow_runs !== false;
+}
 
 const FIRED_RECENTLY = new Set<string>();
 const COOLDOWN_MS = 30_000;
@@ -35,15 +32,14 @@ export interface AgentCompletionPayload {
 
 export function notifyAgentCompletion(p: AgentCompletionPayload): void {
   if (typeof document === 'undefined') return;
-  // Same-window — skip noise. Hidden = tab switched, window minimised, or
-  // (in Electron) another BrowserWindow is in front.
+  if (!notificationsEnabled('agent')) return;
+  // Same-window: skip noise (hidden = tab-switched, minimized, or another BrowserWindow in front).
   if (!document.hidden) return;
   if (typeof Notification === 'undefined') return;
   const perm = ensurePermission();
   if (perm !== 'granted') return;
 
-  // Per-session debounce — if a sub-agent flips completed→error→completed
-  // in quick succession we still only fire one toast.
+  // Per-session debounce: collapse rapid completed/error/completed flips.
   const key = `${p.sessionId}:${p.status}`;
   if (FIRED_RECENTLY.has(key)) return;
   FIRED_RECENTLY.add(key);
@@ -68,7 +64,70 @@ export function notifyAgentCompletion(p: AgentCompletionPayload): void {
       n.close();
     };
   } catch {
-    // Notification API can throw if the page is sandboxed or in a
-    // headless harness — fail silently.
+    // Notification API can throw if sandboxed or headless; fail silently.
   }
+}
+
+export type WorkflowNotificationOutcome = 'open' | 'ack' | 'rerun' | 'edit';
+
+export interface WorkflowRunNotification {
+  workflowId: string;
+  workflowTitle: string;
+  runId?: string;
+  sessionId?: string;
+  status: string;
+  tierKind?: string;
+  fallback?: boolean;
+}
+
+const SUCCESS_TITLES = ['{name} is done', '{name} just wrapped up', 'Heads up: {name} finished', '{name} is ready'];
+const FAILURE_TITLES = ['{name} hit a snag', "{name} couldn't finish", 'Something went sideways on {name}'];
+const LATE_TITLES = ['{name} caught up late', '{name} ran late but made it'];
+
+function workflowTitleFor(p: WorkflowRunNotification): string {
+  const name = p.workflowTitle || 'Workflow';
+  const pool = p.status === 'success' ? SUCCESS_TITLES
+    : p.status === 'failure' ? FAILURE_TITLES
+      : p.status === 'ran_late' ? LATE_TITLES
+        : null;
+  if (!pool) return `${name}: ${p.status}`;
+  // Seed by workflow id + current minute so two workflows pick different copy while one workflow stays stable across a few minutes.
+  const seed = Math.abs((p.workflowId.length + Math.floor(Date.now() / 60_000)) | 0);
+  return pool[seed % pool.length].replace('{name}', name);
+}
+
+function workflowBodyFor(p: WorkflowRunNotification): string {
+  if (p.tierKind && p.fallback) {
+    return `Would have ${p.tierKind === 'call' ? 'called' : 'texted'} you. (Cloud SMS not wired yet.)`;
+  }
+  const verb = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform) ? 'Tap' : 'Click';
+  if (p.status === 'success') return `${verb} to see what it did.`;
+  if (p.status === 'failure') return `${verb} to see what went wrong.`;
+  return `${verb} to open the run.`;
+}
+
+/** Native OS notification for a finished workflow run. Prefers the Electron main process, which reaches Notification Center even with the window hidden or the renderer backgrounded; the renderer's own Notification API is the browser-only fallback and it only fires when the tab is hidden. */
+export function notifyWorkflowRun(p: WorkflowRunNotification): void {
+  if (!notificationsEnabled('workflow')) return;
+  const bridge = typeof window !== 'undefined' ? window.openswarm : undefined;
+  if (!bridge?.notify) {
+    notifyAgentCompletion({
+      sessionId: p.sessionId || p.workflowId,
+      sessionName: p.workflowTitle || 'Workflow',
+      status: p.status === 'success' ? 'completed' : 'error',
+    });
+    return;
+  }
+  bridge.notify({
+    title: workflowTitleFor(p),
+    body: workflowBodyFor(p),
+    deepLink: `openswarm://workflow/${p.workflowId}/run/${p.runId || ''}`,
+    runId: p.runId,
+    workflowId: p.workflowId,
+    actions: [
+      { text: 'Looks good', outcome: 'ack' },
+      { text: 'Re-run', outcome: 'rerun' },
+      { text: 'Adjust', outcome: 'edit' },
+    ],
+  }).catch(() => { /* the OS refused it; the run is still on the canvas */ });
 }
